@@ -21,11 +21,13 @@ import java.util.Map;
 public final class Database implements AutoCloseable {
     private final Storage storage;
     private final Map<String, Table> tables = new LinkedHashMap<>();
+    private final DbMetrics metrics = new DbMetrics();
     private boolean closed;
 
     private DatabaseConnection txConn;
     private List<Op> txOps;
     private List<Runnable> txUndos;
+    private Map<String, int[]> txSavepoints;
 
     private Database(Storage storage) {
         this.storage = storage;
@@ -83,7 +85,40 @@ public final class Database implements AutoCloseable {
         }
     }
 
+    public DbMetrics metrics() {
+        return metrics;
+    }
+
+    public synchronized Map<String, Object> metricsSnapshot() {
+        Map<String, Object> m = new LinkedHashMap<>(metrics.snapshot());
+        long rows = 0;
+        for (Table t : tables.values()) rows += t.rowMap().size();
+        m.put("tables", (long) tables.size());
+        m.put("rows", rows);
+        m.put("active_transaction", txConn != null);
+        return Collections.unmodifiableMap(m);
+    }
+
+    public synchronized String prometheusMetrics() {
+        return metrics.prometheusText(metricsSnapshot());
+    }
+
     public synchronized Result execute(DatabaseConnection conn, String sql, Object... params) {
+        long startNanos = System.nanoTime();
+        try {
+            Result result = executeInternal(conn, sql, params);
+            boolean isQuery = result instanceof QueryResult;
+            long rows = result instanceof QueryResult q ? q.rowCount()
+                    : result instanceof UpdateResult u ? u.affected() : 0L;
+            metrics.recordSuccess(isQuery, rows, System.nanoTime() - startNanos, sql);
+            return result;
+        } catch (RuntimeException e) {
+            metrics.recordError(System.nanoTime() - startNanos, sql, e);
+            throw e;
+        }
+    }
+
+    private synchronized Result executeInternal(DatabaseConnection conn, String sql, Object... params) {
         ensureOpen();
         if (txConn != null && txConn != conn) {
             throw new ZDbException("当前有活动事务，不能执行其他连接的语句");
@@ -106,6 +141,37 @@ public final class Database implements AutoCloseable {
             checkpoint();
             return new OkResult("CHECKPOINT");
         }
+        if (stmt instanceof SqlParser.SavepointStmt sp) {
+            requireTx(conn);
+            String name = TableSchema.normalizeName(sp.name());
+            if (txSavepoints.containsKey(name)) {
+                throw new ZDbException("保存点已存在: " + name);
+            }
+            txSavepoints.put(name, new int[]{txOps.size(), txUndos.size()});
+            return new OkResult("SAVEPOINT");
+        }
+        if (stmt instanceof SqlParser.ReleaseSavepointStmt rp) {
+            requireTx(conn);
+            String name = TableSchema.normalizeName(rp.name());
+            if (txSavepoints.remove(name) == null) throw new ZDbException("保存点不存在: " + name);
+            return new OkResult("RELEASE SAVEPOINT");
+        }
+        if (stmt instanceof SqlParser.RollbackToStmt rt) {
+            requireTx(conn);
+            String name = TableSchema.normalizeName(rt.name());
+            int[] pos = txSavepoints.get(name);
+            if (pos == null) throw new ZDbException("保存点不存在: " + name);
+            for (int i = txUndos.size() - 1; i >= pos[1]; i--) {
+                try {
+                    txUndos.get(i).run();
+                } catch (RuntimeException ignored) {
+                }
+            }
+            txUndos.subList(pos[1], txUndos.size()).clear();
+            txOps.subList(pos[0], txOps.size()).clear();
+            txSavepoints.entrySet().removeIf(e -> e.getValue()[0] > pos[0]);
+            return new OkResult("ROLLBACK TO SAVEPOINT");
+        }
         boolean inTx = txConn == conn;
         List<Op> ops = new ArrayList<>();
         List<Runnable> undos = new ArrayList<>();
@@ -121,13 +187,18 @@ public final class Database implements AutoCloseable {
             txUndos.addAll(undos);
         } else if (!ops.isEmpty()) {
             try {
-                storage.appendBatch(ops);
+                long bytes = storage.appendBatch(ops);
+                metrics.addWalBytes(bytes);
             } catch (RuntimeException e) {
                 undoReverse(undos);
                 throw e;
             }
         }
         return result;
+    }
+
+    private void requireTx(DatabaseConnection conn) {
+        if (txConn != conn) throw new ZDbException("没有活动事务");
     }
 
     private void begin(DatabaseConnection conn) {
@@ -137,24 +208,27 @@ public final class Database implements AutoCloseable {
         txConn = conn;
         txOps = new ArrayList<>();
         txUndos = new ArrayList<>();
+        txSavepoints = new LinkedHashMap<>();
     }
 
     private void commit(DatabaseConnection conn) {
         if (txConn != conn) throw new ZDbException("没有活动事务");
         List<Op> ops = txOps;
         try {
-            if (!ops.isEmpty()) storage.appendBatch(ops);
+            if (!ops.isEmpty()) metrics.addWalBytes(storage.appendBatch(ops));
         } catch (RuntimeException e) {
             undoReverse(txUndos);
             clearTx();
             throw e;
         }
+        metrics.recordCommit();
         clearTx();
     }
 
     private void rollback(DatabaseConnection conn) {
         if (txConn != conn) throw new ZDbException("没有活动事务");
         undoReverse(txUndos);
+        metrics.recordRollback();
         clearTx();
     }
 
@@ -162,6 +236,7 @@ public final class Database implements AutoCloseable {
         txConn = null;
         txOps = null;
         txUndos = null;
+        txSavepoints = null;
     }
 
     private static void undoReverse(List<Runnable> undos) {
@@ -182,6 +257,7 @@ public final class Database implements AutoCloseable {
         ensureOpen();
         List<Op> state = currentStateOps();
         storage.writeSnapshot(state);
+        metrics.recordCheckpoint();
     }
 
     private List<Op> currentStateOps() {

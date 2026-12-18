@@ -117,8 +117,8 @@ public final class Storage implements AutoCloseable {
         }
     }
 
-    public void appendBatch(List<Op> ops) {
-        if (inMemory || ops == null || ops.isEmpty()) return;
+    public long appendBatch(List<Op> ops) {
+        if (inMemory || ops == null || ops.isEmpty()) return 0L;
         try {
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
             DataOutputStream out = new DataOutputStream(bos);
@@ -135,6 +135,7 @@ public final class Storage implements AutoCloseable {
                 while (frame.hasRemaining()) ch.write(frame);
                 if (sync) ch.force(true);
             }
+            return frame.limit();
         } catch (IOException e) {
             throw new ZDbException("写 WAL 失败: " + e.getMessage(), e);
         }

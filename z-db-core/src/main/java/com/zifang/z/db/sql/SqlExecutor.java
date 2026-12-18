@@ -51,7 +51,62 @@ public final class SqlExecutor {
             return new QueryResult(List.of("table"), rows);
         }
         if (stmt instanceof DescribeStmt s) return describe(db, s);
+        if (stmt instanceof ShowMetricsStmt) {
+            List<List<Object>> rows = new ArrayList<>();
+            for (Map.Entry<String, Object> e : db.metricsSnapshot().entrySet()) {
+                rows.add(List.of(e.getKey(), e.getValue()));
+            }
+            return new QueryResult(List.of("metric", "value"), rows);
+        }
+        if (stmt instanceof ShowSlowQueriesStmt) {
+            List<String> cols = List.of("timestamp", "duration_ms", "success", "sql", "error");
+            List<List<Object>> rows = new ArrayList<>();
+            for (Map<String, Object> r : db.metrics().slowQueryRows()) {
+                List<Object> row = new ArrayList<>();
+                row.add(r.get("timestamp"));
+                row.add(r.get("duration_ms"));
+                row.add(r.get("success"));
+                row.add(r.get("sql"));
+                row.add(r.get("error"));
+                rows.add(row);
+            }
+            return new QueryResult(cols, rows);
+        }
+        if (stmt instanceof TruncateStmt s) {
+            rejectDdlInTx(inTx);
+            return delete(db, new DeleteStmt(s.table(), null), new Object[0], ops, undos);
+        }
+        if (stmt instanceof UnionStmt s) return union(db, s, params);
         throw new ZDbException("不支持的语句类型: " + stmt.getClass().getSimpleName());
+    }
+
+    private static Result union(Database db, UnionStmt s, Object[] params) {
+        Result first = select(db, s.parts().get(0), params);
+        if (!(first instanceof QueryResult firstQ)) {
+            throw new ZDbException("UNION 分支必须是查询");
+        }
+        List<String> labels = firstQ.columns();
+        List<List<Object>> rows = new ArrayList<>(firstQ.rows());
+        for (int i = 1; i < s.parts().size(); i++) {
+            Result next = select(db, s.parts().get(i), params);
+            if (!(next instanceof QueryResult nextQ)) throw new ZDbException("UNION 分支必须是查询");
+            if (nextQ.columnCount() != labels.size()) {
+                throw new ZDbException("UNION 列数不一致: " + labels.size() + " vs " + nextQ.columnCount());
+            }
+            boolean all = s.allFlags().get(i - 1);
+            if (all) {
+                rows.addAll(nextQ.rows());
+            } else {
+                Set<List<Object>> seen = new LinkedHashSet<>(rows);
+                List<List<Object>> dedup = new ArrayList<>();
+                for (List<Object> r : rows) dedup.add(r);
+                for (List<Object> r : nextQ.rows()) {
+                    if (seen.add(r)) dedup.add(r);
+                }
+                rows = dedup;
+            }
+        }
+        return new QueryResult(labels, rows);
     }
 
     private static void rejectDdlInTx(boolean inTx) {
@@ -311,19 +366,33 @@ public final class SqlExecutor {
     private record Entry(Ctx ctx, List<Object> values) {}
 
     private static Result select(Database db, SelectStmt s, Object[] params) {
-        Table t = db.table(s.table());
-        TableSchema schema = t.schema();
-        List<Object[]> filtered = filterRows(t, schema, s.where(), params);
-        boolean grouped = !s.groupBy().isEmpty() || hasAggregateInItems(s) || hasAggregate(s.having());
+        TableSchema schema;
+        List<Object[]> filtered;
+        SelectStmt q;
+        if (s.joins().isEmpty()) {
+            Table t = db.table(s.table());
+            schema = t.schema();
+            q = resolveSingleSelect(s, schema, t.schema().name());
+            filtered = filterRows(t, schema, q.where(), params);
+        } else {
+            JoinBuild jb = buildJoin(db, s, params);
+            schema = jb.schema();
+            q = jb.select();
+            filtered = new ArrayList<>();
+            for (Object[] row : jb.rows()) {
+                if (q.where() == null || evalBool(q.where(), row, schema, params, null)) filtered.add(row);
+            }
+        }
+        boolean grouped = !q.groupBy().isEmpty() || hasAggregateInItems(q) || hasAggregate(q.having());
         List<Ctx> ctxs = new ArrayList<>();
         if (grouped) {
-            if (s.groupBy().isEmpty()) {
+            if (q.groupBy().isEmpty()) {
                 ctxs.add(new Ctx(filtered.isEmpty() ? null : filtered.get(0), filtered));
             } else {
                 Map<List<Object>, List<Object[]>> groups = new LinkedHashMap<>();
                 for (Object[] row : filtered) {
                     List<Object> key = new ArrayList<>();
-                    for (Expr g : s.groupBy()) key.add(eval(g, row, schema, params, null));
+                    for (Expr g : q.groupBy()) key.add(eval(g, row, schema, params, null));
                     groups.computeIfAbsent(key, k -> new ArrayList<>()).add(row);
                 }
                 for (List<Object[]> g : groups.values()) {
@@ -333,20 +402,20 @@ public final class SqlExecutor {
         } else {
             for (Object[] row : filtered) ctxs.add(new Ctx(row, null));
         }
-        if (s.having() != null) {
+        if (q.having() != null) {
             List<Ctx> kept = new ArrayList<>();
             for (Ctx c : ctxs) {
-                if (evalBool(s.having(), c.row, schema, params, c.group)) kept.add(c);
+                if (evalBool(q.having(), c.row, schema, params, c.group)) kept.add(c);
             }
             ctxs = kept;
         }
-        List<String> labels = buildLabels(s, schema);
+        List<String> labels = buildLabels(q, schema);
         List<Entry> entries = new ArrayList<>();
         for (Ctx c : ctxs) {
             List<Object> out = new ArrayList<>();
-            for (SelectItem item : s.items()) {
+            for (SelectItem item : q.items()) {
                 if (item.star()) {
-                    for (int i = 0; i < schema.columnCount(); i++) {
+                    for (int i : starIndices(item, schema)) {
                         out.add(c.row == null ? null : c.row[i]);
                     }
                 } else {
@@ -355,14 +424,14 @@ public final class SqlExecutor {
             }
             entries.add(new Entry(c, out));
         }
-        if (s.distinct()) {
+        if (q.distinct()) {
             Map<List<Object>, Entry> dedup = new LinkedHashMap<>();
             for (Entry e : entries) dedup.putIfAbsent(e.values(), e);
             entries = new ArrayList<>(dedup.values());
         }
-        if (!s.orderBy().isEmpty()) {
+        if (!q.orderBy().isEmpty()) {
             entries.sort((a, b) -> {
-                for (OrderItem oi : s.orderBy()) {
+                for (OrderItem oi : q.orderBy()) {
                     Object va = orderValue(oi.expr(), a, labels, schema, params);
                     Object vb = orderValue(oi.expr(), b, labels, schema, params);
                     int c = compareNullable(va, vb);
@@ -372,16 +441,193 @@ public final class SqlExecutor {
             });
         }
         int from = 0;
-        long offset = s.offset() == null ? 0 : s.offset();
+        long offset = q.offset() == null ? 0 : q.offset();
         if (offset > 0) from = (int) Math.min(entries.size(), offset);
         int to = entries.size();
-        if (s.limit() != null) {
-            long lim = Math.max(0, s.limit());
+        if (q.limit() != null) {
+            long lim = Math.max(0, q.limit());
             to = (int) Math.min(entries.size(), from + lim);
         }
         List<List<Object>> rows = new ArrayList<>();
         for (int i = from; i < to; i++) rows.add(entries.get(i).values());
         return new QueryResult(labels, rows);
+    }
+
+    private record JoinBuild(TableSchema schema, List<Object[]> rows, SelectStmt select) {}
+
+    private static JoinBuild buildJoin(Database db, SelectStmt s, Object[] params) {
+        Table base = db.table(s.table());
+        String basePrefix = TableSchema.normalizeName(s.alias() != null ? s.alias() : base.schema().name());
+        TableSchema combined = qualifiedSchema(base.schema(), basePrefix, null);
+        List<Object[]> rows = new ArrayList<>(base.rows());
+        Set<String> prefixes = new LinkedHashSet<>();
+        prefixes.add(basePrefix);
+        for (Join j : s.joins()) {
+            Table right = db.table(j.table());
+            String prefix = TableSchema.normalizeName(j.alias() != null ? j.alias() : right.schema().name());
+            if (!prefixes.add(prefix)) throw new ZDbException("表别名重复: " + prefix);
+            TableSchema nextSchema = qualifiedSchema(right.schema(), prefix, combined);
+            Expr on = resolveJoinedExpr(j.on(), nextSchema);
+            List<Object[]> nextRows = new ArrayList<>();
+            for (Object[] lr : rows) {
+                boolean matched = false;
+                for (Object[] rr : right.rows()) {
+                    Object[] candidate = new Object[nextSchema.columnCount()];
+                    System.arraycopy(lr, 0, candidate, 0, lr.length);
+                    System.arraycopy(rr, 0, candidate, lr.length, rr.length);
+                    if (evalBool(on, candidate, nextSchema, params, null)) {
+                        nextRows.add(candidate);
+                        matched = true;
+                    }
+                }
+                if (!matched && j.left()) {
+                    Object[] padded = new Object[nextSchema.columnCount()];
+                    System.arraycopy(lr, 0, padded, 0, lr.length);
+                    nextRows.add(padded);
+                }
+            }
+            rows = nextRows;
+            combined = nextSchema;
+        }
+        List<SelectItem> items = new ArrayList<>();
+        for (SelectItem item : s.items()) {
+            if (item.star()) items.add(item);
+            else items.add(new SelectItem(resolveJoinedExpr(item.expr(), combined), item.alias(), false, null));
+        }
+        Expr where = s.where() == null ? null : resolveJoinedExpr(s.where(), combined);
+        List<Expr> groupBy = new ArrayList<>();
+        for (Expr g : s.groupBy()) groupBy.add(resolveJoinedExpr(g, combined));
+        Expr having = s.having() == null ? null : resolveJoinedExpr(s.having(), combined);
+        List<OrderItem> orderBy = new ArrayList<>();
+        for (OrderItem oi : s.orderBy()) {
+            orderBy.add(new OrderItem(resolveOrderExpr(oi.expr(), combined), oi.desc()));
+        }
+        SelectStmt resolved = new SelectStmt(items, s.distinct(), s.table(), s.alias(), List.of(),
+                where, groupBy, having, orderBy, s.limit(), s.offset());
+        return new JoinBuild(combined, rows, resolved);
+    }
+
+    private static TableSchema qualifiedSchema(TableSchema table, String prefix, TableSchema previous) {
+        List<ColumnDef> cols = new ArrayList<>();
+        if (previous != null) cols.addAll(previous.columns());
+        for (ColumnDef c : table.columns()) {
+            cols.add(new ColumnDef(prefix + "." + c.name(), c.type(), c.length(), true, false, false, false, null));
+        }
+        return new TableSchema("join", cols);
+    }
+
+    private static SelectStmt resolveSingleSelect(SelectStmt s, TableSchema schema, String tableName) {
+        String alias = s.alias();
+        List<SelectItem> items = new ArrayList<>();
+        for (SelectItem item : s.items()) {
+            if (item.star()) items.add(item);
+            else items.add(new SelectItem(resolveSingleExpr(item.expr(), schema, alias, tableName), item.alias(), false, null));
+        }
+        Expr where = s.where() == null ? null : resolveSingleExpr(s.where(), schema, alias, tableName);
+        List<Expr> groupBy = new ArrayList<>();
+        for (Expr g : s.groupBy()) groupBy.add(resolveSingleExpr(g, schema, alias, tableName));
+        Expr having = s.having() == null ? null : resolveSingleExpr(s.having(), schema, alias, tableName);
+        List<OrderItem> orderBy = new ArrayList<>();
+        for (OrderItem oi : s.orderBy()) {
+            orderBy.add(new OrderItem(resolveSingleExpr(oi.expr(), schema, alias, tableName), oi.desc()));
+        }
+        return new SelectStmt(items, s.distinct(), s.table(), s.alias(), List.of(),
+                where, groupBy, having, orderBy, s.limit(), s.offset());
+    }
+
+    private static Expr resolveSingleExpr(Expr e, TableSchema schema, String alias, String tableName) {
+        if (e instanceof ColumnRef cr) {
+            String n = TableSchema.normalizeName(cr.name());
+            int dot = n.indexOf('.');
+            if (dot > 0) {
+                String p = n.substring(0, dot);
+                String col = n.substring(dot + 1);
+                boolean prefixMatches = p.equals(tableName)
+                        || (alias != null && p.equals(TableSchema.normalizeName(alias)));
+                if (!prefixMatches || !schema.hasColumn(col)) {
+                    throw new ZDbException("列不存在: " + cr.name());
+                }
+                return new ColumnRef(col);
+            }
+            return cr;
+        }
+        return mapExprChildren(e, x -> resolveSingleExpr(x, schema, alias, tableName));
+    }
+
+    private static Expr resolveJoinedExpr(Expr e, TableSchema combined) {
+        if (e instanceof ColumnRef cr) {
+            String n = TableSchema.normalizeName(cr.name());
+            if (n.contains(".")) {
+                if (!combined.hasColumn(n)) throw new ZDbException("列不存在: " + cr.name());
+                return cr;
+            }
+            List<String> matches = new ArrayList<>();
+            for (String colName : combined.columnNames()) {
+                int dot = colName.indexOf('.');
+                String bare = dot >= 0 ? colName.substring(dot + 1) : colName;
+                if (bare.equals(n)) matches.add(colName);
+            }
+            if (matches.isEmpty()) throw new ZDbException("列不存在: " + cr.name());
+            if (matches.size() > 1) throw new ZDbException("列名歧义: " + cr.name());
+            return new ColumnRef(matches.get(0));
+        }
+        return mapExprChildren(e, x -> resolveJoinedExpr(x, combined));
+    }
+
+    private static Expr resolveOrderExpr(Expr e, TableSchema combined) {
+        if (e instanceof ColumnRef cr && !cr.name().contains(".")) {
+            String n = TableSchema.normalizeName(cr.name());
+            List<String> matches = new ArrayList<>();
+            for (String colName : combined.columnNames()) {
+                int dot = colName.indexOf('.');
+                String bare = dot >= 0 ? colName.substring(dot + 1) : colName;
+                if (bare.equals(n)) matches.add(colName);
+            }
+            if (matches.size() > 1) throw new ZDbException("列名歧义: " + cr.name());
+            if (matches.size() == 1) return new ColumnRef(matches.get(0));
+            return cr;
+        }
+        return resolveJoinedExpr(e, combined);
+    }
+
+    private static Expr mapExprChildren(Expr e, java.util.function.UnaryOperator<Expr> fn) {
+        if (e instanceof Binary b) return new Binary(b.op(), fn.apply(b.left()), fn.apply(b.right()));
+        if (e instanceof Unary u) return new Unary(u.op(), fn.apply(u.expr()));
+        if (e instanceof IsNull n) return new IsNull(fn.apply(n.expr()), n.negated());
+        if (e instanceof InList n) {
+            List<Expr> vals = new ArrayList<>();
+            for (Expr v : n.values()) vals.add(fn.apply(v));
+            return new InList(fn.apply(n.expr()), vals, n.negated());
+        }
+        if (e instanceof Between b) return new Between(fn.apply(b.expr()), fn.apply(b.low()), fn.apply(b.high()), b.negated());
+        if (e instanceof Like l) return new Like(fn.apply(l.expr()), fn.apply(l.pattern()), l.negated());
+        if (e instanceof FuncCall f) {
+            List<Expr> args = new ArrayList<>();
+            for (Expr a : f.args()) args.add(fn.apply(a));
+            return new FuncCall(f.name(), args, f.star());
+        }
+        return e;
+    }
+
+    private static List<Integer> starIndices(SelectItem item, TableSchema schema) {
+        List<Integer> idx = new ArrayList<>();
+        if (item.starTable() == null) {
+            for (int i = 0; i < schema.columnCount(); i++) idx.add(i);
+            return idx;
+        }
+        String prefix = TableSchema.normalizeName(item.starTable()) + ".";
+        boolean anyQualified = false;
+        for (int i = 0; i < schema.columnCount(); i++) {
+            String name = schema.column(i).name();
+            if (name.contains(".")) anyQualified = true;
+            if (name.startsWith(prefix)) idx.add(i);
+        }
+        if (!anyQualified) {
+            for (int i = 0; i < schema.columnCount(); i++) idx.add(i);
+        } else if (idx.isEmpty()) {
+            throw new ZDbException("列不存在: " + item.starTable() + ".*");
+        }
+        return idx;
     }
 
     private static Object orderValue(Expr expr, Entry entry, List<String> labels, TableSchema schema, Object[] params) {
@@ -398,11 +644,11 @@ public final class SqlExecutor {
         List<String> labels = new ArrayList<>();
         for (SelectItem item : s.items()) {
             if (item.star()) {
-                labels.addAll(schema.columnNames());
+                for (int i : starIndices(item, schema)) labels.add(schema.columnNames().get(i));
             } else if (item.alias() != null) {
                 labels.add(item.alias());
             } else if (item.expr() instanceof ColumnRef cr) {
-                labels.add(TableSchema.normalizeName(cr.name()));
+                labels.add(unqualified(TableSchema.normalizeName(cr.name())));
             } else if (item.expr() instanceof FuncCall f) {
                 String args = f.star() ? "*" : f.args().isEmpty() ? "" : labelOf(f.args().get(0));
                 labels.add(f.name().toLowerCase(Locale.ROOT) + "(" + args + ")");
@@ -413,8 +659,13 @@ public final class SqlExecutor {
         return labels;
     }
 
+    private static String unqualified(String name) {
+        int dot = name.indexOf('.');
+        return dot >= 0 ? name.substring(dot + 1) : name;
+    }
+
     private static String labelOf(Expr e) {
-        if (e instanceof ColumnRef cr) return TableSchema.normalizeName(cr.name());
+        if (e instanceof ColumnRef cr) return unqualified(TableSchema.normalizeName(cr.name()));
         if (e instanceof Literal) return "?";
         return "expr";
     }

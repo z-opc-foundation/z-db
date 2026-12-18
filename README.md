@@ -11,11 +11,12 @@
 
 ## 特性
 
-- **SQL 子集**：`CREATE TABLE [IF NOT EXISTS]`（类型、NOT NULL、DEFAULT、PRIMARY KEY、UNIQUE、AUTO_INCREMENT、表级主键/唯一约束）、`DROP TABLE [IF EXISTS]`、`CREATE [UNIQUE] INDEX [IF NOT EXISTS]`、`DROP INDEX [IF EXISTS]`、`INSERT`（单行/多行/指定列/DEFAULT/参数 `?`）、`UPDATE`、`DELETE`、`SELECT`（WHERE / ORDER BY / LIMIT / OFFSET / GROUP BY / HAVING / DISTINCT / 别名 / 聚合 / 标量函数）、`BEGIN`、`COMMIT`、`ROLLBACK`、`CHECKPOINT`、`SHOW TABLES`、`DESCRIBE`。
+- **SQL 子集**：`CREATE TABLE [IF NOT EXISTS]`（类型、NOT NULL、DEFAULT、PRIMARY KEY、UNIQUE、AUTO_INCREMENT、表级主键/唯一约束）、`DROP TABLE [IF EXISTS]`、`CREATE [UNIQUE] INDEX [IF NOT EXISTS]`、`DROP INDEX [IF EXISTS]`、`INSERT`（单行/多行/指定列/DEFAULT/参数 `?`）、`UPDATE`、`DELETE`、`TRUNCATE [TABLE]`、`SELECT`（WHERE / ORDER BY / LIMIT / OFFSET / GROUP BY / HAVING / DISTINCT / 别名 / 聚合 / 标量函数 / `UNION [ALL]` / `[INNER|LEFT] JOIN ... ON` 与表别名）、`BEGIN`、`COMMIT`、`ROLLBACK`、`SAVEPOINT`、`ROLLBACK TO [SAVEPOINT]`、`RELEASE SAVEPOINT`、`CHECKPOINT`、`SHOW TABLES`、`SHOW METRICS`、`SHOW SLOW_QUERIES`、`DESCRIBE`。
 - **类型**：`INT`、`BIGINT`、`DOUBLE`、`DECIMAL`、`VARCHAR(n)`、`BOOLEAN`、`TIMESTAMP`。
 - **索引与约束**：主键/唯一约束（单列与联合）、普通/唯一二级索引、单列等值谓词自动走索引候选集。
-- **事务与原子性**：显式事务（undo 日志支持回滚）、自动提交语句的 WAL 批量写入；多行 INSERT/UPDATE/DELETE 中途失败自动回滚本语句。
+- **事务与原子性**：显式事务（undo 日志支持回滚）、保存点（SAVEPOINT / ROLLBACK TO / RELEASE）、自动提交语句的 WAL 批量写入；多行 INSERT/UPDATE/DELETE 中途失败自动回滚本语句。
 - **持久化**：`wal.log` 帧格式 `[magic][len][crc32][payload]`，自动截断崩溃产生的半截/损坏尾帧；`snapshot.bin` 通过临时文件 + fsync + 原子改名写入；`CHECKPOINT` 合并快照并清空 WAL。
+- **自带观测**：`DbMetrics` 记录语句/查询/更新/错误计数、返回与影响行数、事务提交/回滚、检查点、WAL 字节、延迟总计/均值/最大、慢查询环形缓存（默认阈值 50ms，可用 `setSlowThresholdMillis` 调整）。可通过 `db.metricsSnapshot()`、`db.prometheusMetrics()`（`zdb_*` 指标）、SQL `SHOW METRICS` / `SHOW SLOW_QUERIES` 读取。
 - **JDBC**：`DriverManager` 自动发现；支持 `Statement`、`PreparedStatement` 参数绑定、`ResultSet`、`DatabaseMetaData`、`setAutoCommit(false)` / `commit` / `rollback`。
 
 ## 快速开始
@@ -60,9 +61,19 @@ try (Connection conn = DriverManager.getConnection("jdbc:zdb:file:/data/zdb")) {
 
 持久化目录包含 `wal.log` 与 `snapshot.bin`。每次提交在返回前写 WAL；`CHECKPOINT` 或 `DatabaseConnection.checkpoint()` 生成新快照并截断 WAL。
 
+### 观测
+
+```java
+db.metrics().setSlowThresholdMillis(20);       // 可调慢查询阈值
+Map<String, Object> snap = db.metricsSnapshot();
+String prom = db.prometheusMetrics();          // Prometheus 文本暴露
+QueryResult slow = c.query("SHOW SLOW_QUERIES");
+QueryResult allMetrics = c.query("SHOW METRICS");
+```
+
 ## 边界
 
-当前不包含：JOIN、子查询、视图、ALTER TABLE、外键、触发器、多版本并发控制（内置串行化写锁与单活动事务）、网络服务协议。适合单机嵌入式/轻量数据场景。
+当前不包含：子查询、视图、ALTER TABLE、外键、触发器、多版本并发控制（内置串行化写锁与单活动事务）、网络服务协议。适合单机嵌入式/轻量数据场景。
 
 ## 构建与测试
 

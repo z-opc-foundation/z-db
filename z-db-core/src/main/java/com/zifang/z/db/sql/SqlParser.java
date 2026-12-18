@@ -21,7 +21,14 @@ public final class SqlParser {
     public record RollbackStmt() implements Stmt {}
     public record CheckpointStmt() implements Stmt {}
     public record ShowTablesStmt() implements Stmt {}
+    public record ShowMetricsStmt() implements Stmt {}
+    public record ShowSlowQueriesStmt() implements Stmt {}
     public record DescribeStmt(String table) implements Stmt {}
+    public record SavepointStmt(String name) implements Stmt {}
+    public record RollbackToStmt(String name) implements Stmt {}
+    public record ReleaseSavepointStmt(String name) implements Stmt {}
+    public record TruncateStmt(String table) implements Stmt {}
+    public record UnionStmt(List<SelectStmt> parts, List<Boolean> allFlags) implements Stmt {}
 
     public record ColumnSpec(String name, DataType type, int length, boolean nullable,
                              boolean primaryKey, boolean unique, boolean autoIncrement, Expr defaultExpr) {}
@@ -46,13 +53,15 @@ public final class SqlParser {
 
     public record DeleteStmt(String table, Expr where) implements Stmt {}
 
-    public record SelectItem(Expr expr, String alias, boolean star) {}
+    public record SelectItem(Expr expr, String alias, boolean star, String starTable) {}
 
     public record OrderItem(Expr expr, boolean desc) {}
 
-    public record SelectStmt(List<SelectItem> items, boolean distinct, String table, Expr where,
-                             List<Expr> groupBy, Expr having, List<OrderItem> orderBy,
-                             Long limit, Long offset) implements Stmt {}
+    public record Join(String table, String alias, boolean left, Expr on) {}
+
+    public record SelectStmt(List<SelectItem> items, boolean distinct, String table, String alias,
+                             List<Join> joins, Expr where, List<Expr> groupBy, Expr having,
+                             List<OrderItem> orderBy, Long limit, Long offset) implements Stmt {}
 
     public interface Expr {}
     public record Literal(Object value) implements Expr {}
@@ -249,9 +258,14 @@ public final class SqlParser {
             case "CREATE" -> parseCreate();
             case "DROP" -> parseDrop();
             case "INSERT" -> parseInsert();
-            case "SELECT" -> parseSelect();
+            case "SELECT" -> parseSelectOrUnion();
             case "UPDATE" -> parseUpdate();
             case "DELETE" -> parseDelete();
+            case "TRUNCATE" -> {
+                next();
+                matchKw("TABLE");
+                yield new TruncateStmt(expectIdent());
+            }
             case "BEGIN" -> {
                 next();
                 matchKw("TRANSACTION");
@@ -268,7 +282,20 @@ public final class SqlParser {
             }
             case "ROLLBACK" -> {
                 next();
+                if (matchKw("TO")) {
+                    matchKw("SAVEPOINT");
+                    yield new RollbackToStmt(expectIdent());
+                }
                 yield new RollbackStmt();
+            }
+            case "SAVEPOINT" -> {
+                next();
+                yield new SavepointStmt(expectIdent());
+            }
+            case "RELEASE" -> {
+                next();
+                matchKw("SAVEPOINT");
+                yield new ReleaseSavepointStmt(expectIdent());
             }
             case "CHECKPOINT" -> {
                 next();
@@ -276,8 +303,10 @@ public final class SqlParser {
             }
             case "SHOW" -> {
                 next();
-                expectKw("TABLES");
-                yield new ShowTablesStmt();
+                if (matchKw("TABLES")) yield new ShowTablesStmt();
+                if (matchKw("METRICS")) yield new ShowMetricsStmt();
+                if (matchKw("SLOW_QUERIES")) yield new ShowSlowQueriesStmt();
+                throw error("SHOW 只支持 TABLES / METRICS / SLOW_QUERIES");
             }
             case "DESCRIBE", "DESC" -> {
                 next();
@@ -466,32 +495,66 @@ public final class SqlParser {
 
     public static final Object DEFAULT_MARKER = new Object();
 
-    private Stmt parseSelect() {
+    private Stmt parseSelectOrUnion() {
+        List<SelectStmt> parts = new ArrayList<>();
+        List<Boolean> allFlags = new ArrayList<>();
+        parts.add(parseSelect());
+        while (matchKw("UNION")) {
+            boolean all = matchKw("ALL");
+            allFlags.add(all);
+            parts.add(parseSelect());
+        }
+        return parts.size() == 1 ? parts.get(0) : new UnionStmt(parts, allFlags);
+    }
+
+    private SelectStmt parseSelect() {
         next();
         boolean distinct = matchKw("DISTINCT");
         List<SelectItem> items = new ArrayList<>();
         while (true) {
             if (matchSym("*")) {
-                items.add(new SelectItem(null, null, true));
+                items.add(new SelectItem(null, null, true, null));
             } else if (peek().type == T.IDENT && tokens.get(pos + 1).type == T.SYMBOL
                     && tokens.get(pos + 1).text.equals(".") && tokens.get(pos + 2).type == T.SYMBOL
                     && tokens.get(pos + 2).text.equals("*")) {
+                String starTable = peek().text;
                 pos += 3;
-                items.add(new SelectItem(null, null, true));
+                items.add(new SelectItem(null, null, true, starTable));
             } else {
                 Expr e = parseExpr();
                 String alias = null;
                 if (matchKw("AS")) {
                     alias = expectIdent();
-                } else if (peek().type == T.IDENT && !isClauseKeyword(peek().text)) {
+                } else if (peek().type == T.IDENT && !isClauseKeyword(peek().text) && !isJoinKeyword(peek().text)) {
                     alias = expectIdent();
                 }
-                items.add(new SelectItem(e, alias, false));
+                items.add(new SelectItem(e, alias, false, null));
             }
             if (!matchSym(",")) break;
         }
         expectKw("FROM");
         String table = expectIdent();
+        String alias = parseOptionalAlias();
+        List<Join> joins = new ArrayList<>();
+        while (true) {
+            boolean left = false;
+            if (matchKw("INNER")) {
+                expectKw("JOIN");
+            } else if (matchKw("LEFT")) {
+                matchKw("OUTER");
+                expectKw("JOIN");
+                left = true;
+            } else if (matchKw("JOIN")) {
+                // 默认 INNER JOIN
+            } else {
+                break;
+            }
+            String jt = expectIdent();
+            String ja = parseOptionalAlias();
+            expectKw("ON");
+            Expr on = parseExpr();
+            joins.add(new Join(jt, ja, left, on));
+        }
         Expr where = null;
         List<Expr> groupBy = new ArrayList<>();
         Expr having = null;
@@ -520,13 +583,29 @@ public final class SqlParser {
             if (matchKw("OFFSET")) offset = Long.parseLong(next().text);
         }
         if (matchKw("OFFSET")) offset = Long.parseLong(next().text);
-        return new SelectStmt(items, distinct, table, where, groupBy, having, orderBy, limit, offset);
+        return new SelectStmt(items, distinct, table, alias, joins, where, groupBy, having, orderBy, limit, offset);
+    }
+
+    private String parseOptionalAlias() {
+        if (matchKw("AS")) return expectIdent();
+        if (peek().type == T.IDENT && !isClauseKeyword(peek().text) && !isJoinKeyword(peek().text)) {
+            return expectIdent();
+        }
+        return null;
+    }
+
+    private boolean isJoinKeyword(String text) {
+        String t = text.toUpperCase(Locale.ROOT);
+        return switch (t) {
+            case "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "ON" -> true;
+            default -> false;
+        };
     }
 
     private boolean isClauseKeyword(String text) {
         String t = text.toUpperCase(Locale.ROOT);
         return switch (t) {
-            case "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "AND", "OR", "UNION", "ASC", "DESC" -> true;
+            case "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "AND", "OR", "UNION", "ASC", "DESC", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "ON" -> true;
             default -> false;
         };
     }
@@ -714,6 +793,12 @@ public final class SqlParser {
                 return new FuncCall(up, args, star);
             }
             next();
+            if (peek().type == T.SYMBOL && peek().text.equals(".")
+                    && pos + 1 < tokens.size() && tokens.get(pos + 1).type == T.IDENT) {
+                pos++;
+                String col = expectIdent();
+                return new ColumnRef(word + "." + col);
+            }
             return new ColumnRef(word);
         }
         throw error("期望表达式");
