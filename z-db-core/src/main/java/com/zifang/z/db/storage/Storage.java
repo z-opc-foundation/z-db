@@ -1,0 +1,338 @@
+package com.zifang.z.db.storage;
+
+import com.zifang.z.db.ZDbException;
+import com.zifang.z.db.model.ColumnDef;
+import com.zifang.z.db.model.DataType;
+import com.zifang.z.db.model.TableSchema;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.math.BigDecimal;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.zip.CRC32;
+
+/**
+ * 持久化层：快照 snapshot.bin（临时文件 + fsync + 原子改名）+ WAL wal.log（帧级 CRC32）。
+ */
+public final class Storage implements AutoCloseable {
+    private static final int WAL_MAGIC = 0x5A444257; // ZDBW
+    private static final int SNAP_MAGIC = 0x5A444253; // ZDBS
+    private static final int VERSION = 1;
+
+    private final Path dir;
+    private final Path walPath;
+    private final Path snapshotPath;
+    private final boolean inMemory;
+    private final boolean sync;
+
+    public Storage(Path dir, boolean inMemory, boolean sync) {
+        this.dir = dir;
+        this.inMemory = inMemory;
+        this.sync = sync;
+        this.walPath = dir == null ? null : dir.resolve("wal.log");
+        this.snapshotPath = dir == null ? null : dir.resolve("snapshot.bin");
+        if (!inMemory) {
+            try {
+                Files.createDirectories(dir);
+                if (!Files.exists(walPath)) Files.createFile(walPath);
+            } catch (IOException e) {
+                throw new ZDbException("初始化存储失败: " + dir, e);
+            }
+        }
+    }
+
+    public Path directory() {
+        return dir;
+    }
+
+    public List<Op> loadSnapshot() {
+        if (inMemory || !Files.exists(snapshotPath)) return List.of();
+        try {
+            byte[] bytes = Files.readAllBytes(snapshotPath);
+            if (bytes.length == 0) return List.of();
+            DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes));
+            int magic = in.readInt();
+            if (magic != SNAP_MAGIC) throw new ZDbException("快照文件魔数错误");
+            int version = in.readInt();
+            if (version != VERSION) throw new ZDbException("不支持的快照版本: " + version);
+            int count = in.readInt();
+            List<Op> ops = new ArrayList<>(Math.max(0, count));
+            for (int i = 0; i < count; i++) ops.add(readOp(in));
+            return ops;
+        } catch (IOException e) {
+            throw new ZDbException("读取快照失败: " + e.getMessage(), e);
+        }
+    }
+
+    public List<Op> loadWal() {
+        if (inMemory || !Files.exists(walPath)) return List.of();
+        try {
+            byte[] all = Files.readAllBytes(walPath);
+            List<Op> ops = new ArrayList<>();
+            int pos = 0;
+            int lastGood = 0;
+            while (pos + 12 <= all.length) {
+                ByteBuffer buf = ByteBuffer.wrap(all, pos, all.length - pos);
+                int magic = buf.getInt();
+                int len = buf.getInt();
+                int crc = buf.getInt();
+                if (magic != WAL_MAGIC || len < 0 || len > all.length - pos - 12) break;
+                byte[] payload = new byte[len];
+                buf.get(payload);
+                CRC32 c = new CRC32();
+                c.update(payload);
+                if ((int) c.getValue() != crc) break;
+                try {
+                    DataInputStream in = new DataInputStream(new ByteArrayInputStream(payload));
+                    int count = in.readInt();
+                    for (int i = 0; i < count; i++) ops.add(readOp(in));
+                } catch (IOException | RuntimeException e) {
+                    break;
+                }
+                pos += 12 + len;
+                lastGood = pos;
+            }
+            if (lastGood < all.length) {
+                // 崩溃可能留下半截尾帧，截断到最后一个完整帧
+                try (FileChannel ch = FileChannel.open(walPath, StandardOpenOption.WRITE)) {
+                    ch.truncate(lastGood);
+                    ch.force(true);
+                }
+            }
+            return ops;
+        } catch (IOException e) {
+            throw new ZDbException("读取 WAL 失败: " + e.getMessage(), e);
+        }
+    }
+
+    public void appendBatch(List<Op> ops) {
+        if (inMemory || ops == null || ops.isEmpty()) return;
+        try {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            DataOutputStream out = new DataOutputStream(bos);
+            out.writeInt(ops.size());
+            for (Op op : ops) writeOp(out, op);
+            out.flush();
+            byte[] payload = bos.toByteArray();
+            CRC32 crc = new CRC32();
+            crc.update(payload);
+            ByteBuffer frame = ByteBuffer.allocate(12 + payload.length);
+            frame.putInt(WAL_MAGIC).putInt(payload.length).putInt((int) crc.getValue()).put(payload);
+            frame.flip();
+            try (FileChannel ch = FileChannel.open(walPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND)) {
+                while (frame.hasRemaining()) ch.write(frame);
+                if (sync) ch.force(true);
+            }
+        } catch (IOException e) {
+            throw new ZDbException("写 WAL 失败: " + e.getMessage(), e);
+        }
+    }
+
+    public void writeSnapshot(List<Op> ops) {
+        if (inMemory) return;
+        Path tmp = dir.resolve("snapshot.bin.tmp");
+        try {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            DataOutputStream out = new DataOutputStream(bos);
+            out.writeInt(SNAP_MAGIC);
+            out.writeInt(VERSION);
+            out.writeInt(ops.size());
+            for (Op op : ops) writeOp(out, op);
+            out.flush();
+            byte[] bytes = bos.toByteArray();
+            try (FileChannel ch = FileChannel.open(tmp, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+                ByteBuffer buf = ByteBuffer.wrap(bytes);
+                while (buf.hasRemaining()) ch.write(buf);
+                if (sync) ch.force(true);
+            }
+            try {
+                Files.move(tmp, snapshotPath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+                Files.move(tmp, snapshotPath, StandardCopyOption.REPLACE_EXISTING);
+            }
+            try (FileChannel ch = FileChannel.open(walPath, StandardOpenOption.WRITE)) {
+                ch.truncate(0);
+                if (sync) ch.force(true);
+            }
+        } catch (IOException e) {
+            throw new ZDbException("写快照失败: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public void close() {
+        // 每次写都带 fsync，无需额外动作
+    }
+
+    private static void writeOp(DataOutputStream out, Op op) throws IOException {
+        out.writeByte(op.kind.ordinal());
+        switch (op.kind) {
+            case CREATE_TABLE -> writeSchema(out, op.schema);
+            case DROP_TABLE -> writeString(out, op.table);
+            case CREATE_INDEX -> {
+                writeString(out, op.table);
+                writeString(out, op.indexName);
+                out.writeBoolean(op.unique);
+                out.writeInt(op.columns.size());
+                for (String c : op.columns) writeString(out, c);
+            }
+            case DROP_INDEX -> {
+                writeString(out, op.table);
+                writeString(out, op.indexName);
+            }
+            case INSERT, UPDATE -> {
+                writeString(out, op.table);
+                out.writeLong(op.rowId);
+                out.writeInt(op.values.length);
+                for (Object v : op.values) writeValue(out, v);
+            }
+            case DELETE -> {
+                writeString(out, op.table);
+                out.writeLong(op.rowId);
+            }
+        }
+    }
+
+    private static Op readOp(DataInputStream in) throws IOException {
+        int ord = in.readUnsignedByte();
+        if (ord >= Op.Kind.values().length) throw new IOException("未知操作类型: " + ord);
+        Op.Kind kind = Op.Kind.values()[ord];
+        return switch (kind) {
+            case CREATE_TABLE -> Op.createTable(readSchema(in));
+            case DROP_TABLE -> Op.dropTable(readString(in));
+            case CREATE_INDEX -> {
+                String table = readString(in);
+                String name = readString(in);
+                boolean unique = in.readBoolean();
+                int n = in.readInt();
+                List<String> cols = new ArrayList<>();
+                for (int i = 0; i < n; i++) cols.add(readString(in));
+                yield Op.createIndex(table, name, cols, unique);
+            }
+            case DROP_INDEX -> Op.dropIndex(readString(in), readString(in));
+            case INSERT -> Op.insert(readString(in), in.readLong(), readValues(in));
+            case UPDATE -> Op.update(readString(in), in.readLong(), readValues(in));
+            case DELETE -> Op.delete(readString(in), in.readLong());
+        };
+    }
+
+    private static Object[] readValues(DataInputStream in) throws IOException {
+        int n = in.readInt();
+        Object[] values = new Object[n];
+        for (int i = 0; i < n; i++) values[i] = readValue(in);
+        return values;
+    }
+
+    private static void writeSchema(DataOutputStream out, TableSchema schema) throws IOException {
+        writeString(out, schema.name());
+        out.writeInt(schema.columnCount());
+        for (ColumnDef c : schema.columns()) {
+            writeString(out, c.name());
+            out.writeByte(c.type().ordinal());
+            out.writeInt(c.length());
+            out.writeBoolean(c.nullable());
+            out.writeBoolean(c.primaryKey());
+            out.writeBoolean(c.unique());
+            out.writeBoolean(c.autoIncrement());
+            if (c.defaultValue() == null) {
+                out.writeBoolean(false);
+            } else {
+                out.writeBoolean(true);
+                writeValue(out, c.defaultValue());
+            }
+        }
+    }
+
+    private static TableSchema readSchema(DataInputStream in) throws IOException {
+        String name = readString(in);
+        int n = in.readInt();
+        List<ColumnDef> cols = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            String cname = readString(in);
+            DataType type = DataType.values()[in.readUnsignedByte()];
+            int length = in.readInt();
+            boolean nullable = in.readBoolean();
+            boolean pk = in.readBoolean();
+            boolean unique = in.readBoolean();
+            boolean auto = in.readBoolean();
+            Object def = in.readBoolean() ? readValue(in) : null;
+            cols.add(new ColumnDef(cname, type, length, nullable, pk, unique, auto, def));
+        }
+        return new TableSchema(name, cols);
+    }
+
+    private static void writeString(DataOutputStream out, String s) throws IOException {
+        if (s == null) {
+            out.writeInt(-1);
+            return;
+        }
+        byte[] b = s.getBytes(StandardCharsets.UTF_8);
+        out.writeInt(b.length);
+        out.write(b);
+    }
+
+    private static String readString(DataInputStream in) throws IOException {
+        int len = in.readInt();
+        if (len < 0) return null;
+        if (len > 64 * 1024 * 1024) throw new IOException("字符串过长: " + len);
+        byte[] b = new byte[len];
+        in.readFully(b);
+        return new String(b, StandardCharsets.UTF_8);
+    }
+
+    private static void writeValue(DataOutputStream out, Object v) throws IOException {
+        if (v == null) {
+            out.writeByte(0);
+        } else if (v instanceof Integer i) {
+            out.writeByte(1);
+            out.writeInt(i);
+        } else if (v instanceof Long l) {
+            out.writeByte(2);
+            out.writeLong(l);
+        } else if (v instanceof Double d) {
+            out.writeByte(3);
+            out.writeDouble(d);
+        } else if (v instanceof BigDecimal bd) {
+            out.writeByte(4);
+            writeString(out, bd.toPlainString());
+        } else if (v instanceof String s) {
+            out.writeByte(5);
+            writeString(out, s);
+        } else if (v instanceof Boolean b) {
+            out.writeByte(6);
+            out.writeBoolean(b);
+        } else if (v instanceof LocalDateTime ts) {
+            out.writeByte(7);
+            writeString(out, ts.toString());
+        } else {
+            throw new IOException("不支持的存储值类型: " + v.getClass());
+        }
+    }
+
+    private static Object readValue(DataInputStream in) throws IOException {
+        int tag = in.readUnsignedByte();
+        return switch (tag) {
+            case 0 -> null;
+            case 1 -> in.readInt();
+            case 2 -> in.readLong();
+            case 3 -> in.readDouble();
+            case 4 -> new BigDecimal(readString(in));
+            case 5 -> readString(in);
+            case 6 -> in.readBoolean();
+            case 7 -> LocalDateTime.parse(readString(in));
+            default -> throw new IOException("未知值类型: " + tag);
+        };
+    }
+}
