@@ -26,5 +26,18 @@
             <version>5.9.3</version>
             <scope>test</scope>
         </dependency>
+        <!-- 连接池适配验证（仅测试域）：z-util 自研连接池 + HikariCP 基准对照 -->
+        <dependency>
+            <groupId>io.github.yuku123</groupId>
+            <artifactId>z-util-jdbc</artifactId>
+            <version>1.2.14</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.zaxxer</groupId>
+            <artifactId>HikariCP</artifactId>
+            <version>6.3.3</version>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 </project>
