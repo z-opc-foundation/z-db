@@ -15,7 +15,9 @@
 - **类型**：`INT`、`BIGINT`、`DOUBLE`、`DECIMAL`、`VARCHAR(n)`、`BOOLEAN`、`TIMESTAMP`。
 - **索引与约束**：主键/唯一约束（单列与联合）、普通/唯一二级索引、单列等值谓词自动走索引候选集。
 - **事务与原子性**：显式事务（undo 日志支持回滚）、保存点（SAVEPOINT / ROLLBACK TO / RELEASE）、自动提交语句的 WAL 批量写入；多行 INSERT/UPDATE/DELETE 中途失败自动回滚本语句。
-- **持久化**：`wal.log` 帧格式 `[magic][len][crc32][payload]`，自动截断崩溃产生的半截/损坏尾帧；`snapshot.bin` 通过临时文件 + fsync + 原子改名写入；`CHECKPOINT` 合并快照并清空 WAL。
+- **持久化与恢复**：`wal.log` 帧携带 LSN/时间戳与 CRC32，自动截断崩溃产生的半截/损坏尾帧；`snapshot.bin` 带检查点 LSN 与整文件 CRC，临时文件 + fsync + 原子改名写入；`CHECKPOINT` 合并快照并清空 WAL；恢复时跳过 LSN 不大于快照的旧 WAL 帧，保证检查点中断后幂等恢复。打开后可读取 `db.recoveryReport()` / SQL `SHOW RECOVERY` 获知重放帧数、跳过帧数、截断字节等恢复诊断。
+- **备份 / 还原 / 时间点恢复**：`db.backup(dir)` 生成一致快照与带 SHA-256 校验的 `backup.meta`；`Database.restore(backupDir, targetDir)` 校验后还原；`Database.recoverToLsn(sourceDir, targetDir, lsn)` 与 `Database.recoverToTimestamp(sourceDir, targetDir, ts)` 支持按 LSN 或时间戳的时间点恢复；`db.verify()` 校验表行、索引映射及 WAL/快照文件并返回 `IntegrityReport`。
+- **类 binlog**：`binlog.NNNNNN` 追加式事务日志（`BEGIN`/DDL/DML 行级前后镜像/`COMMIT`），仅记录已提交事务，支持轮转（`Database.open(dir, sync, maxBinlogFileBytes, maxBinlogFiles)`）、保留清理、`binlog.index`、按 `BinlogPosition` 位点读取、损坏尾帧截断、`db.binlog().readAllRecords()`、`SHOW BINLOG [LIMIT n]`，以及 `db.replayBinlog(sourceDir)` 离线重放到目标库。
 - **自带观测**：`DbMetrics` 记录语句/查询/更新/错误计数、返回与影响行数、事务提交/回滚、检查点、WAL 字节、延迟总计/均值/最大、慢查询环形缓存（默认阈值 50ms，可用 `setSlowThresholdMillis` 调整）。可通过 `db.metricsSnapshot()`、`db.prometheusMetrics()`（`zdb_*` 指标）、SQL `SHOW METRICS` / `SHOW SLOW_QUERIES` 读取。
 - **JDBC**：`DriverManager` 自动发现；支持 `Statement`、`PreparedStatement` 参数绑定、`ResultSet`、`DatabaseMetaData`、`setAutoCommit(false)` / `commit` / `rollback`。
 
@@ -59,7 +61,23 @@ try (Connection conn = DriverManager.getConnection("jdbc:zdb:file:/data/zdb")) {
 }
 ```
 
-持久化目录包含 `wal.log` 与 `snapshot.bin`。每次提交在返回前写 WAL；`CHECKPOINT` 或 `DatabaseConnection.checkpoint()` 生成新快照并截断 WAL。
+持久化目录包含 `wal.log`、`snapshot.bin`、`binlog.NNNNNN` 与 `binlog.index`。每次提交在返回前写 WAL 与 binlog；`CHECKPOINT` 或 `DatabaseConnection.checkpoint()` 生成新快照并截断 WAL。
+
+### 恢复与 binlog
+
+```java
+try (Database db = Database.open(Path.of("/data/zdb"))) {
+    BackupInfo backup = db.backup(Path.of("/backup/zdb"));   // 一致备份 + SHA-256 校验
+    IntegrityReport integrity = db.verify();                  // 表/索引/文件完整性
+    RecoveryReport recovery = db.recoveryReport();            // 打开时的恢复诊断
+    db.binlog().readAllRecords();                             // 读取 binlog 事件
+}
+try (Database restored = Database.restore(Path.of("/backup/zdb"), Path.of("/data/zdb-restored"))) { }
+try (Database pitr = Database.recoverToLsn(Path.of("/data/zdb"), Path.of("/data/zdb-pitr"), 42L)) { }
+try (Database replica = Database.open(Path.of("/data/zdb-replica"))) {
+    replica.replayBinlog(Path.of("/data/zdb"));               // 重放 binlog 重建数据
+}
+```
 
 ### 观测
 

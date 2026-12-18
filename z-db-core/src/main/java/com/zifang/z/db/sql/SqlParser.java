@@ -20,6 +20,8 @@ public final class SqlParser {
     public record CommitStmt() implements Stmt {}
     public record RollbackStmt() implements Stmt {}
     public record CheckpointStmt() implements Stmt {}
+    public record ShowBinlogStmt(Long limit) implements Stmt {}
+    public record ShowRecoveryStmt() implements Stmt {}
     public record ShowTablesStmt() implements Stmt {}
     public record ShowMetricsStmt() implements Stmt {}
     public record ShowSlowQueriesStmt() implements Stmt {}
@@ -306,7 +308,21 @@ public final class SqlParser {
                 if (matchKw("TABLES")) yield new ShowTablesStmt();
                 if (matchKw("METRICS")) yield new ShowMetricsStmt();
                 if (matchKw("SLOW_QUERIES")) yield new ShowSlowQueriesStmt();
-                throw error("SHOW 只支持 TABLES / METRICS / SLOW_QUERIES");
+                if (matchKw("BINLOG")) {
+                    Long limit = null;
+                    if (matchKw("LIMIT")) {
+                        Token n = next();
+                        if (n.type != T.NUMBER) throw error("SHOW BINLOG LIMIT 需要数字");
+                        try {
+                            limit = Long.parseLong(n.text);
+                        } catch (NumberFormatException e) {
+                            throw error("SHOW BINLOG LIMIT 需要整数");
+                        }
+                    }
+                    yield new ShowBinlogStmt(limit);
+                }
+                if (matchKw("RECOVERY")) yield new ShowRecoveryStmt();
+                throw error("SHOW 只支持 TABLES / METRICS / SLOW_QUERIES / BINLOG / RECOVERY");
             }
             case "DESCRIBE", "DESC" -> {
                 next();

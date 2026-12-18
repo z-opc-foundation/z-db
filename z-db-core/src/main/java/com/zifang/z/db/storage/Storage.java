@@ -24,18 +24,74 @@ import java.util.List;
 import java.util.zip.CRC32;
 
 /**
- * 持久化层：快照 snapshot.bin（临时文件 + fsync + 原子改名）+ WAL wal.log（帧级 CRC32）。
+ * 持久化层：快照 snapshot.bin（临时文件 + fsync + 原子改名）+ WAL wal.log（帧级 CRC32、LSN、时间戳）。
+ * 快照记录检查点 LSN，恢复时跳过 LSN 不大于快照的 WAL 帧，保证检查点中断后的幂等恢复。
  */
 public final class Storage implements AutoCloseable {
-    private static final int WAL_MAGIC = 0x5A444257; // ZDBW
+    private static final int WAL_MAGIC_V1 = 0x5A444257; // ZDBW (旧格式, 12 字节头)
+    private static final int WAL_MAGIC = 0x5A444232; // ZDB2 (新格式, 28 字节头: magic/len/crc/lsn/time)
     private static final int SNAP_MAGIC = 0x5A444253; // ZDBS
-    private static final int VERSION = 1;
+    private static final int VERSION = 2;
+    private static final int WAL_HEADER_V1 = 12;
+    private static final int WAL_HEADER = 28;
+
+    public record SourceData(SnapshotData snapshot, WalLoadResult wal) {}
+
+    public static final class SnapshotData {
+        public final List<Op> ops;
+        public final long lsn;
+        public final long timestampMillis;
+        public final boolean loaded;
+
+        public SnapshotData(List<Op> ops, long lsn, long timestampMillis, boolean loaded) {
+            this.ops = ops;
+            this.lsn = lsn;
+            this.timestampMillis = timestampMillis;
+            this.loaded = loaded;
+        }
+    }
+
+    public static final class WalRecord {
+        public final long lsn;
+        public final long timestampMillis;
+        public final List<Op> ops;
+        public final int frameBytes;
+
+        public WalRecord(long lsn, long timestampMillis, List<Op> ops, int frameBytes) {
+            this.lsn = lsn;
+            this.timestampMillis = timestampMillis;
+            this.ops = ops;
+            this.frameBytes = frameBytes;
+        }
+    }
+
+    public static final class WalLoadResult {
+        public final List<WalRecord> records;
+        public final int frames;
+        public final int skippedFrames;
+        public final long truncatedBytes;
+        public final boolean corruptedTail;
+        public final long lastLsn;
+        public final long lastTimestampMillis;
+
+        public WalLoadResult(List<WalRecord> records, int frames, int skippedFrames,
+                             long truncatedBytes, boolean corruptedTail, long lastLsn, long lastTimestampMillis) {
+            this.records = records;
+            this.frames = frames;
+            this.skippedFrames = skippedFrames;
+            this.truncatedBytes = truncatedBytes;
+            this.corruptedTail = corruptedTail;
+            this.lastLsn = lastLsn;
+            this.lastTimestampMillis = lastTimestampMillis;
+        }
+    }
 
     private final Path dir;
     private final Path walPath;
     private final Path snapshotPath;
     private final boolean inMemory;
     private final boolean sync;
+    private long lastLsn;
 
     public Storage(Path dir, boolean inMemory, boolean sync) {
         this.dir = dir;
@@ -57,68 +113,202 @@ public final class Storage implements AutoCloseable {
         return dir;
     }
 
-    public List<Op> loadSnapshot() {
-        if (inMemory || !Files.exists(snapshotPath)) return List.of();
+    public Path walPath() {
+        return walPath;
+    }
+
+    public Path snapshotPath() {
+        return snapshotPath;
+    }
+
+    public long getLastLsn() {
+        return lastLsn;
+    }
+
+    public void setLastLsn(long lsn) {
+        if (lsn > lastLsn) lastLsn = lsn;
+    }
+
+    public SnapshotData loadSnapshot() {
+        if (inMemory || !Files.exists(snapshotPath)) {
+            return new SnapshotData(List.of(), 0L, 0L, false);
+        }
         try {
-            byte[] bytes = Files.readAllBytes(snapshotPath);
-            if (bytes.length == 0) return List.of();
-            DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes));
-            int magic = in.readInt();
-            if (magic != SNAP_MAGIC) throw new ZDbException("快照文件魔数错误");
-            int version = in.readInt();
-            if (version != VERSION) throw new ZDbException("不支持的快照版本: " + version);
-            int count = in.readInt();
-            List<Op> ops = new ArrayList<>(Math.max(0, count));
-            for (int i = 0; i < count; i++) ops.add(readOp(in));
-            return ops;
+            return parseSnapshot(Files.readAllBytes(snapshotPath));
         } catch (IOException e) {
             throw new ZDbException("读取快照失败: " + e.getMessage(), e);
         }
     }
 
-    public List<Op> loadWal() {
-        if (inMemory || !Files.exists(walPath)) return List.of();
+    public static SnapshotData readSnapshotFile(Path snapshotPath) throws IOException {
+        if (!Files.exists(snapshotPath)) return new SnapshotData(List.of(), 0L, 0L, false);
+        return parseSnapshot(Files.readAllBytes(snapshotPath));
+    }
+
+    public static SnapshotData parseSnapshot(byte[] bytes) {
+        if (bytes.length == 0) return new SnapshotData(List.of(), 0L, 0L, false);
+        try {
+            DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes));
+            int magic = in.readInt();
+            if (magic != SNAP_MAGIC) throw new ZDbException("快照文件魔数错误");
+            int version = in.readInt();
+            if (version == 1) {
+                int count = in.readInt();
+                List<Op> ops = new ArrayList<>(Math.max(0, count));
+                for (int i = 0; i < count; i++) ops.add(readOp(in));
+                return new SnapshotData(ops, 0L, 0L, true);
+            }
+            if (version != VERSION) throw new ZDbException("不支持的快照版本: " + version);
+            if (bytes.length < 8 + 8 + 8 + 4 + 4) throw new ZDbException("快照文件不完整");
+            int expectedCrc = ByteBuffer.wrap(bytes, bytes.length - 4, 4).getInt();
+            CRC32 crc = new CRC32();
+            crc.update(bytes, 0, bytes.length - 4);
+            if ((int) crc.getValue() != expectedCrc) throw new ZDbException("快照文件校验失败");
+            long lsn = in.readLong();
+            long ts = in.readLong();
+            int count = in.readInt();
+            List<Op> ops = new ArrayList<>(Math.max(0, count));
+            for (int i = 0; i < count; i++) ops.add(readOp(in));
+            long consumed = bytes.length - in.available();
+            if (consumed != bytes.length - 4) throw new ZDbException("快照文件尾随脏数据");
+            return new SnapshotData(ops, lsn, ts, true);
+        } catch (IOException e) {
+            throw new ZDbException("读取快照失败: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 读取快照（v2 文件读取 lsn/时间戳；v1 返回 0）。
+     */
+    public static SnapshotData readSnapshotFileChecked(Path snapshotPath) throws IOException {
+        if (!Files.exists(snapshotPath)) return new SnapshotData(List.of(), 0L, 0L, false);
+        byte[] bytes = Files.readAllBytes(snapshotPath);
+        if (bytes.length < 8) return parseSnapshot(bytes);
+        try {
+            DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes));
+            int magic = in.readInt();
+            if (magic != SNAP_MAGIC) throw new ZDbException("快照文件魔数错误");
+            int version = in.readInt();
+            if (version == 1) return parseSnapshot(bytes);
+            if (version != VERSION) throw new ZDbException("不支持的快照版本: " + version);
+            if (bytes.length < 8 + 8 + 8 + 4 + 4) throw new ZDbException("快照文件不完整");
+            int expectedCrc = ByteBuffer.wrap(bytes, bytes.length - 4, 4).getInt();
+            CRC32 crc = new CRC32();
+            crc.update(bytes, 0, bytes.length - 4);
+            if ((int) crc.getValue() != expectedCrc) throw new ZDbException("快照文件校验失败");
+            long lsn = in.readLong();
+            long ts = in.readLong();
+            int count = in.readInt();
+            List<Op> ops = new ArrayList<>(Math.max(0, count));
+            for (int i = 0; i < count; i++) ops.add(readOp(in));
+            long consumed = bytes.length - in.available();
+            if (consumed != bytes.length - 4) throw new ZDbException("快照文件尾随脏数据");
+            return new SnapshotData(ops, lsn, ts, true);
+        } catch (RuntimeException e) {
+            throw e;
+        }
+    }
+
+    public WalLoadResult loadWal(long snapshotLsn) {
+        return loadWal(snapshotLsn, true);
+    }
+
+    public WalLoadResult loadWal(long snapshotLsn, boolean repair) {
+        if (inMemory || !Files.exists(walPath)) {
+            return new WalLoadResult(List.of(), 0, 0, 0L, false, 0L, 0L);
+        }
         try {
             byte[] all = Files.readAllBytes(walPath);
-            List<Op> ops = new ArrayList<>();
+            List<WalRecord> records = new ArrayList<>();
             int pos = 0;
             int lastGood = 0;
-            while (pos + 12 <= all.length) {
+            int frames = 0;
+            int skipped = 0;
+            long maxLsn = 0L;
+            long lastTs = 0L;
+            boolean corrupted = false;
+            while (pos + 4 <= all.length) {
                 ByteBuffer buf = ByteBuffer.wrap(all, pos, all.length - pos);
                 int magic = buf.getInt();
-                int len = buf.getInt();
-                int crc = buf.getInt();
-                if (magic != WAL_MAGIC || len < 0 || len > all.length - pos - 12) break;
+                int header;
+                int len;
+                int crc;
+                long lsn;
+                long ts;
+                if (magic == WAL_MAGIC) {
+                    if (pos + WAL_HEADER > all.length) {
+                        corrupted = true;
+                        break;
+                    }
+                    header = WAL_HEADER;
+                    len = buf.getInt();
+                    crc = buf.getInt();
+                    lsn = buf.getLong();
+                    ts = buf.getLong();
+                } else if (magic == WAL_MAGIC_V1) {
+                    if (pos + WAL_HEADER_V1 > all.length) {
+                        corrupted = true;
+                        break;
+                    }
+                    header = WAL_HEADER_V1;
+                    len = buf.getInt();
+                    crc = buf.getInt();
+                    lsn = 0L;
+                    ts = 0L;
+                } else {
+                    corrupted = true;
+                    break;
+                }
+                if (len < 0 || len > all.length - pos - header) {
+                    corrupted = true;
+                    break;
+                }
                 byte[] payload = new byte[len];
                 buf.get(payload);
                 CRC32 c = new CRC32();
                 c.update(payload);
-                if ((int) c.getValue() != crc) break;
+                if ((int) c.getValue() != crc) {
+                    corrupted = true;
+                    break;
+                }
+                List<Op> ops;
                 try {
                     DataInputStream in = new DataInputStream(new ByteArrayInputStream(payload));
                     int count = in.readInt();
+                    ops = new ArrayList<>(Math.max(0, count));
                     for (int i = 0; i < count; i++) ops.add(readOp(in));
                 } catch (IOException | RuntimeException e) {
+                    corrupted = true;
                     break;
                 }
-                pos += 12 + len;
+                pos += header + len;
                 lastGood = pos;
+                frames++;
+                if (lsn > maxLsn) maxLsn = lsn;
+                if (ts > lastTs) lastTs = ts;
+                if (lsn > 0 && lsn <= snapshotLsn) {
+                    skipped++;
+                    continue;
+                }
+                records.add(new WalRecord(lsn, ts, ops, header + len));
             }
-            if (lastGood < all.length) {
-                // 崩溃可能留下半截尾帧，截断到最后一个完整帧
+            if (lastGood < all.length) corrupted = true;
+            long truncated = all.length - lastGood;
+            if (repair && truncated > 0) {
+                // 崩溃可能留下半截/损坏尾帧，截断到最后一个完整帧
                 try (FileChannel ch = FileChannel.open(walPath, StandardOpenOption.WRITE)) {
                     ch.truncate(lastGood);
                     ch.force(true);
                 }
             }
-            return ops;
+            return new WalLoadResult(records, frames, skipped, truncated, corrupted, maxLsn, lastTs);
         } catch (IOException e) {
             throw new ZDbException("读取 WAL 失败: " + e.getMessage(), e);
         }
     }
 
-    public long appendBatch(List<Op> ops) {
-        if (inMemory || ops == null || ops.isEmpty()) return 0L;
+    public WalRecord appendBatch(List<Op> ops, long timestampMillis) {
+        if (inMemory || ops == null || ops.isEmpty()) return null;
         try {
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
             DataOutputStream out = new DataOutputStream(bos);
@@ -128,44 +318,73 @@ public final class Storage implements AutoCloseable {
             byte[] payload = bos.toByteArray();
             CRC32 crc = new CRC32();
             crc.update(payload);
-            ByteBuffer frame = ByteBuffer.allocate(12 + payload.length);
-            frame.putInt(WAL_MAGIC).putInt(payload.length).putInt((int) crc.getValue()).put(payload);
+            long lsn = ++lastLsn;
+            ByteBuffer frame = ByteBuffer.allocate(WAL_HEADER + payload.length);
+            frame.putInt(WAL_MAGIC).putInt(payload.length).putInt((int) crc.getValue())
+                    .putLong(lsn).putLong(timestampMillis).put(payload);
             frame.flip();
             try (FileChannel ch = FileChannel.open(walPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND)) {
                 while (frame.hasRemaining()) ch.write(frame);
                 if (sync) ch.force(true);
             }
-            return frame.limit();
+            return new WalRecord(lsn, timestampMillis, List.copyOf(ops), frame.limit());
         } catch (IOException e) {
             throw new ZDbException("写 WAL 失败: " + e.getMessage(), e);
         }
     }
 
-    public void writeSnapshot(List<Op> ops) {
+    public void writeSnapshot(List<Op> ops, long lsn, long timestampMillis) {
         if (inMemory) return;
-        Path tmp = dir.resolve("snapshot.bin.tmp");
+        try {
+            writeSnapshotFile(snapshotPath, ops, lsn, timestampMillis, sync);
+            try (FileChannel ch = FileChannel.open(walPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+                if (sync) ch.force(true);
+            }
+        } catch (IOException e) {
+            throw new ZDbException("写快照失败: " + e.getMessage(), e);
+        }
+    }
+
+    public static void writeSnapshotFile(Path file, List<Op> ops, long lsn, long timestampMillis, boolean sync) {
+        if (file.getParent() != null) {
+            try {
+                Files.createDirectories(file.getParent());
+            } catch (IOException e) {
+                throw new ZDbException("创建快照目录失败: " + file.getParent(), e);
+            }
+        }
+        Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
         try {
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
             DataOutputStream out = new DataOutputStream(bos);
             out.writeInt(SNAP_MAGIC);
             out.writeInt(VERSION);
+            out.writeLong(lsn);
+            out.writeLong(timestampMillis);
             out.writeInt(ops.size());
             for (Op op : ops) writeOp(out, op);
             out.flush();
-            byte[] bytes = bos.toByteArray();
+            byte[] body = bos.toByteArray();
+            CRC32 crc = new CRC32();
+            crc.update(body);
             try (FileChannel ch = FileChannel.open(tmp, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
-                ByteBuffer buf = ByteBuffer.wrap(bytes);
+                ByteBuffer buf = ByteBuffer.wrap(body);
                 while (buf.hasRemaining()) ch.write(buf);
+                ByteBuffer tail = ByteBuffer.allocate(4).putInt((int) crc.getValue()).flip();
+                while (tail.hasRemaining()) ch.write(tail);
                 if (sync) ch.force(true);
             }
             try {
-                Files.move(tmp, snapshotPath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                Files.move(tmp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             } catch (java.nio.file.AtomicMoveNotSupportedException e) {
-                Files.move(tmp, snapshotPath, StandardCopyOption.REPLACE_EXISTING);
+                Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
             }
-            try (FileChannel ch = FileChannel.open(walPath, StandardOpenOption.WRITE)) {
-                ch.truncate(0);
-                if (sync) ch.force(true);
+            if (sync) {
+                try (FileChannel dir = FileChannel.open(file.getParent() == null ? Path.of(".") : file.getParent(), StandardOpenOption.READ)) {
+                    dir.force(true);
+                } catch (IOException ignored) {
+                    // 部分平台不支持目录 fsync
+                }
             }
         } catch (IOException e) {
             throw new ZDbException("写快照失败: " + e.getMessage(), e);
@@ -177,7 +396,7 @@ public final class Storage implements AutoCloseable {
         // 每次写都带 fsync，无需额外动作
     }
 
-    private static void writeOp(DataOutputStream out, Op op) throws IOException {
+    static void writeOp(DataOutputStream out, Op op) throws IOException {
         out.writeByte(op.kind.ordinal());
         switch (op.kind) {
             case CREATE_TABLE -> writeSchema(out, op.schema);
@@ -196,8 +415,7 @@ public final class Storage implements AutoCloseable {
             case INSERT, UPDATE -> {
                 writeString(out, op.table);
                 out.writeLong(op.rowId);
-                out.writeInt(op.values.length);
-                for (Object v : op.values) writeValue(out, v);
+                writeValues(out, op.values);
             }
             case DELETE -> {
                 writeString(out, op.table);
@@ -206,7 +424,7 @@ public final class Storage implements AutoCloseable {
         }
     }
 
-    private static Op readOp(DataInputStream in) throws IOException {
+    static Op readOp(DataInputStream in) throws IOException {
         int ord = in.readUnsignedByte();
         if (ord >= Op.Kind.values().length) throw new IOException("未知操作类型: " + ord);
         Op.Kind kind = Op.Kind.values()[ord];
@@ -229,14 +447,24 @@ public final class Storage implements AutoCloseable {
         };
     }
 
-    private static Object[] readValues(DataInputStream in) throws IOException {
+    static void writeValues(DataOutputStream out, Object[] values) throws IOException {
+        if (values == null) {
+            out.writeInt(-1);
+            return;
+        }
+        out.writeInt(values.length);
+        for (Object v : values) writeValue(out, v);
+    }
+
+    static Object[] readValues(DataInputStream in) throws IOException {
         int n = in.readInt();
+        if (n < 0) return null;
         Object[] values = new Object[n];
         for (int i = 0; i < n; i++) values[i] = readValue(in);
         return values;
     }
 
-    private static void writeSchema(DataOutputStream out, TableSchema schema) throws IOException {
+    static void writeSchema(DataOutputStream out, TableSchema schema) throws IOException {
         writeString(out, schema.name());
         out.writeInt(schema.columnCount());
         for (ColumnDef c : schema.columns()) {
@@ -256,7 +484,7 @@ public final class Storage implements AutoCloseable {
         }
     }
 
-    private static TableSchema readSchema(DataInputStream in) throws IOException {
+    static TableSchema readSchema(DataInputStream in) throws IOException {
         String name = readString(in);
         int n = in.readInt();
         List<ColumnDef> cols = new ArrayList<>();
@@ -274,7 +502,7 @@ public final class Storage implements AutoCloseable {
         return new TableSchema(name, cols);
     }
 
-    private static void writeString(DataOutputStream out, String s) throws IOException {
+    static void writeString(DataOutputStream out, String s) throws IOException {
         if (s == null) {
             out.writeInt(-1);
             return;
@@ -284,7 +512,7 @@ public final class Storage implements AutoCloseable {
         out.write(b);
     }
 
-    private static String readString(DataInputStream in) throws IOException {
+    static String readString(DataInputStream in) throws IOException {
         int len = in.readInt();
         if (len < 0) return null;
         if (len > 64 * 1024 * 1024) throw new IOException("字符串过长: " + len);
@@ -293,7 +521,7 @@ public final class Storage implements AutoCloseable {
         return new String(b, StandardCharsets.UTF_8);
     }
 
-    private static void writeValue(DataOutputStream out, Object v) throws IOException {
+    static void writeValue(DataOutputStream out, Object v) throws IOException {
         if (v == null) {
             out.writeByte(0);
         } else if (v instanceof Integer i) {
@@ -322,7 +550,7 @@ public final class Storage implements AutoCloseable {
         }
     }
 
-    private static Object readValue(DataInputStream in) throws IOException {
+    static Object readValue(DataInputStream in) throws IOException {
         int tag = in.readUnsignedByte();
         return switch (tag) {
             case 0 -> null;

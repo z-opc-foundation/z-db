@@ -13,6 +13,7 @@ import com.zifang.z.db.model.Table;
 import com.zifang.z.db.model.TableSchema;
 import com.zifang.z.db.model.Value;
 import com.zifang.z.db.sql.SqlParser.*;
+import com.zifang.z.db.storage.BinlogEvent;
 import com.zifang.z.db.storage.Op;
 
 import java.math.BigDecimal;
@@ -36,14 +37,14 @@ public final class SqlExecutor {
     }
 
     public static Result execute(Database db, Stmt stmt, Object[] params, boolean inTx,
-                                 List<Op> ops, List<Runnable> undos) {
-        if (stmt instanceof CreateTableStmt s) return createTable(db, s, params, inTx, ops);
-        if (stmt instanceof DropTableStmt s) return dropTable(db, s, inTx, ops);
-        if (stmt instanceof CreateIndexStmt s) return createIndex(db, s, inTx, ops);
-        if (stmt instanceof DropIndexStmt s) return dropIndex(db, s, inTx, ops);
-        if (stmt instanceof InsertStmt s) return insert(db, s, params, ops, undos);
-        if (stmt instanceof UpdateStmt s) return update(db, s, params, ops, undos);
-        if (stmt instanceof DeleteStmt s) return delete(db, s, params, ops, undos);
+                                 List<Op> ops, List<Runnable> undos, List<BinlogEvent> changes) {
+        if (stmt instanceof CreateTableStmt s) return createTable(db, s, params, inTx, ops, changes);
+        if (stmt instanceof DropTableStmt s) return dropTable(db, s, inTx, ops, changes);
+        if (stmt instanceof CreateIndexStmt s) return createIndex(db, s, inTx, ops, changes);
+        if (stmt instanceof DropIndexStmt s) return dropIndex(db, s, inTx, ops, changes);
+        if (stmt instanceof InsertStmt s) return insert(db, s, params, ops, undos, changes);
+        if (stmt instanceof UpdateStmt s) return update(db, s, params, ops, undos, changes);
+        if (stmt instanceof DeleteStmt s) return delete(db, s, params, ops, undos, changes);
         if (stmt instanceof SelectStmt s) return select(db, s, params);
         if (stmt instanceof ShowTablesStmt) {
             List<List<Object>> rows = new ArrayList<>();
@@ -74,7 +75,7 @@ public final class SqlExecutor {
         }
         if (stmt instanceof TruncateStmt s) {
             rejectDdlInTx(inTx);
-            return delete(db, new DeleteStmt(s.table(), null), new Object[0], ops, undos);
+            return delete(db, new DeleteStmt(s.table(), null), new Object[0], ops, undos, changes);
         }
         if (stmt instanceof UnionStmt s) return union(db, s, params);
         throw new ZDbException("不支持的语句类型: " + stmt.getClass().getSimpleName());
@@ -113,7 +114,8 @@ public final class SqlExecutor {
         if (inTx) throw new ZDbException("显式事务中不支持 DDL 语句");
     }
 
-    private static Result createTable(Database db, CreateTableStmt s, Object[] params, boolean inTx, List<Op> ops) {
+    private static Result createTable(Database db, CreateTableStmt s, Object[] params, boolean inTx,
+                                      List<Op> ops, List<BinlogEvent> changes) {
         rejectDdlInTx(inTx);
         String tableName = TableSchema.normalizeName(s.name());
         if (db.findTable(tableName) != null) {
@@ -153,6 +155,7 @@ public final class SqlExecutor {
         }
         TableSchema schema = new TableSchema(tableName, columns);
         Table table = new Table(schema);
+        if (changes != null) changes.add(BinlogEvent.createTable(schema));
         List<Op> extra = new ArrayList<>();
         for (UniqueKey uk : s.uniqueKeys()) {
             List<String> cols = new ArrayList<>();
@@ -167,6 +170,7 @@ public final class SqlExecutor {
             while (table.index(idxName) != null) idxName = base + "_" + (suffix++);
             table.createIndex(idxName, cols, true);
             extra.add(Op.createIndex(tableName, idxName, cols, true));
+            if (changes != null) changes.add(BinlogEvent.createIndex(tableName, idxName, cols, true));
         }
         db.putTable(table);
         ops.add(Op.createTable(schema));
@@ -174,7 +178,7 @@ public final class SqlExecutor {
         return new OkResult("CREATE TABLE");
     }
 
-    private static Result dropTable(Database db, DropTableStmt s, boolean inTx, List<Op> ops) {
+    private static Result dropTable(Database db, DropTableStmt s, boolean inTx, List<Op> ops, List<BinlogEvent> changes) {
         rejectDdlInTx(inTx);
         String name = TableSchema.normalizeName(s.name());
         Table t = db.removeTable(name);
@@ -183,10 +187,11 @@ public final class SqlExecutor {
             throw new ZDbException("表不存在: " + name);
         }
         ops.add(Op.dropTable(name));
+        if (changes != null) changes.add(BinlogEvent.dropTable(name));
         return new OkResult("DROP TABLE");
     }
 
-    private static Result createIndex(Database db, CreateIndexStmt s, boolean inTx, List<Op> ops) {
+    private static Result createIndex(Database db, CreateIndexStmt s, boolean inTx, List<Op> ops, List<BinlogEvent> changes) {
         rejectDdlInTx(inTx);
         Table t = db.table(s.table());
         String idxName = TableSchema.normalizeName(s.indexName());
@@ -198,10 +203,11 @@ public final class SqlExecutor {
         for (String c : s.columns()) cols.add(TableSchema.normalizeName(c));
         t.createIndex(idxName, cols, s.unique());
         ops.add(Op.createIndex(t.schema().name(), idxName, cols, s.unique()));
+        if (changes != null) changes.add(BinlogEvent.createIndex(t.schema().name(), idxName, cols, s.unique()));
         return new OkResult("CREATE INDEX");
     }
 
-    private static Result dropIndex(Database db, DropIndexStmt s, boolean inTx, List<Op> ops) {
+    private static Result dropIndex(Database db, DropIndexStmt s, boolean inTx, List<Op> ops, List<BinlogEvent> changes) {
         rejectDdlInTx(inTx);
         String idxName = TableSchema.normalizeName(s.indexName());
         Table t;
@@ -216,10 +222,11 @@ public final class SqlExecutor {
         }
         t.dropIndex(idxName);
         ops.add(Op.dropIndex(t.schema().name(), idxName));
+        if (changes != null) changes.add(BinlogEvent.dropIndex(t.schema().name(), idxName));
         return new OkResult("DROP INDEX");
     }
 
-    private static Result insert(Database db, InsertStmt s, Object[] params, List<Op> ops, List<Runnable> undos) {
+    private static Result insert(Database db, InsertStmt s, Object[] params, List<Op> ops, List<Runnable> undos, List<BinlogEvent> changes) {
         Table t = db.table(s.table());
         TableSchema schema = t.schema();
         int ncols = schema.columnCount();
@@ -268,6 +275,7 @@ public final class SqlExecutor {
             long rowId = t.insertAuto(prepared);
             Object[] stored = t.getRow(rowId).clone();
             ops.add(Op.insert(schema.name(), rowId, stored));
+            if (changes != null) changes.add(BinlogEvent.insert(schema.name(), rowId, stored.clone()));
             undos.add(() -> t.delete(rowId));
             affected++;
         }
@@ -283,7 +291,7 @@ public final class SqlExecutor {
         return eval(e, null, null, params, null);
     }
 
-    private static Result update(Database db, UpdateStmt s, Object[] params, List<Op> ops, List<Runnable> undos) {
+    private static Result update(Database db, UpdateStmt s, Object[] params, List<Op> ops, List<Runnable> undos, List<BinlogEvent> changes) {
         Table t = db.table(s.table());
         TableSchema schema = t.schema();
         List<Integer> assignIdx = new ArrayList<>();
@@ -308,12 +316,13 @@ public final class SqlExecutor {
             t.update(rowId, next);
             Object[] stored = t.getRow(rowId).clone();
             ops.add(Op.update(schema.name(), rowId, stored));
+            if (changes != null) changes.add(BinlogEvent.update(schema.name(), rowId, oldCopy, stored.clone()));
             undos.add(() -> t.update(rowId, oldCopy));
         }
         return new UpdateResult(matches.size());
     }
 
-    private static Result delete(Database db, DeleteStmt s, Object[] params, List<Op> ops, List<Runnable> undos) {
+    private static Result delete(Database db, DeleteStmt s, Object[] params, List<Op> ops, List<Runnable> undos, List<BinlogEvent> changes) {
         Table t = db.table(s.table());
         TableSchema schema = t.schema();
         List<Long> matches = new ArrayList<>();
@@ -328,6 +337,7 @@ public final class SqlExecutor {
             Object[] oldCopy = old.clone();
             t.delete(rowId);
             ops.add(Op.delete(schema.name(), rowId));
+            if (changes != null) changes.add(BinlogEvent.delete(schema.name(), rowId, oldCopy));
             undos.add(() -> t.insert(rowId, oldCopy));
         }
         return new UpdateResult(matches.size());
