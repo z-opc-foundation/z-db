@@ -248,12 +248,14 @@ public final class SqlExecutor {
             Object[] prepared = new Object[ncols];
             boolean[] provided = new boolean[ncols];
             if (targetIdx == null) {
-                if (exprRow.size() != ncols) {
-                    throw new ZDbException("INSERT 值数量不匹配: 期望 " + ncols + "，实际 " + exprRow.size());
-                }
-                for (int i = 0; i < ncols; i++) {
-                    prepared[i] = evalInsertValue(exprRow.get(i), params);
-                    provided[i] = !isDefaultMarker(exprRow.get(i));
+                if (!exprRow.isEmpty()) {
+                    if (exprRow.size() != ncols) {
+                        throw new ZDbException("INSERT 值数量不匹配: 期望 " + ncols + "，实际 " + exprRow.size());
+                    }
+                    for (int i = 0; i < ncols; i++) {
+                        prepared[i] = evalInsertValue(exprRow.get(i), params);
+                        provided[i] = !isDefaultMarker(exprRow.get(i));
+                    }
                 }
             } else {
                 if (exprRow.size() != targetIdx.length) {
@@ -376,10 +378,23 @@ public final class SqlExecutor {
     private record Entry(Ctx ctx, List<Object> values) {}
 
     private static Result select(Database db, SelectStmt s, Object[] params) {
+        if (s.table() == null && s.fromSubquery() == null) {
+            return selectWithoutFrom(s, params);
+        }
         TableSchema schema;
         List<Object[]> filtered;
         SelectStmt q;
-        if (s.joins().isEmpty()) {
+        if (s.fromSubquery() != null) {
+            Result inner = select(db, s.fromSubquery(), params);
+            if (!(inner instanceof QueryResult innerQ)) throw new ZDbException("FROM 子查询必须是查询语句");
+            schema = schemaFromQueryResult(innerQ);
+            q = resolveSingleSelect(s, schema, "subquery");
+            filtered = new ArrayList<>();
+            for (List<Object> r : innerQ.rows()) {
+                Object[] row = r.toArray();
+                if (q.where() == null || evalBool(q.where(), row, schema, params, null)) filtered.add(row);
+            }
+        } else if (s.joins().isEmpty()) {
             Table t = db.table(s.table());
             schema = t.schema();
             q = resolveSingleSelect(s, schema, t.schema().name());
@@ -463,6 +478,28 @@ public final class SqlExecutor {
         return new QueryResult(labels, rows);
     }
 
+    private static Result selectWithoutFrom(SelectStmt s, Object[] params) {
+        if (!s.joins().isEmpty()) throw new ZDbException("SELECT JOIN 需要 FROM");
+        for (SelectItem item : s.items()) {
+            if (item.star()) throw new ZDbException("SELECT * 需要 FROM");
+        }
+        List<String> labels = buildLabels(s, null);
+        List<List<Object>> rows = new ArrayList<>();
+        if (s.where() == null || evalBool(s.where(), null, null, params, null)) {
+            List<Object> out = new ArrayList<>();
+            for (SelectItem item : s.items()) {
+                out.add(eval(item.expr(), null, null, params, null));
+            }
+            rows.add(out);
+        }
+        int from = 0;
+        long offset = s.offset() == null ? 0 : s.offset();
+        if (offset > 0) from = (int) Math.min(rows.size(), offset);
+        int to = rows.size();
+        if (s.limit() != null) to = (int) Math.min(rows.size(), from + Math.max(0, s.limit()));
+        return new QueryResult(labels, new ArrayList<>(rows.subList(from, to)));
+    }
+
     private record JoinBuild(TableSchema schema, List<Object[]> rows, SelectStmt select) {}
 
     private static JoinBuild buildJoin(Database db, SelectStmt s, Object[] params) {
@@ -513,8 +550,16 @@ public final class SqlExecutor {
             orderBy.add(new OrderItem(resolveOrderExpr(oi.expr(), combined), oi.desc()));
         }
         SelectStmt resolved = new SelectStmt(items, s.distinct(), s.table(), s.alias(), List.of(),
-                where, groupBy, having, orderBy, s.limit(), s.offset());
+                where, groupBy, having, orderBy, s.limit(), s.offset(), null);
         return new JoinBuild(combined, rows, resolved);
+    }
+
+    private static TableSchema schemaFromQueryResult(QueryResult qr) {
+        List<ColumnDef> cols = new ArrayList<>();
+        for (String name : qr.columns()) {
+            cols.add(new ColumnDef(name, DataType.VARCHAR, 0, true, false, false, false, null));
+        }
+        return new TableSchema("subquery", cols);
     }
 
     private static TableSchema qualifiedSchema(TableSchema table, String prefix, TableSchema previous) {
@@ -542,7 +587,7 @@ public final class SqlExecutor {
             orderBy.add(new OrderItem(resolveSingleExpr(oi.expr(), schema, alias, tableName), oi.desc()));
         }
         return new SelectStmt(items, s.distinct(), s.table(), s.alias(), List.of(),
-                where, groupBy, having, orderBy, s.limit(), s.offset());
+                where, groupBy, having, orderBy, s.limit(), s.offset(), null);
     }
 
     private static Expr resolveSingleExpr(Expr e, TableSchema schema, String alias, String tableName) {

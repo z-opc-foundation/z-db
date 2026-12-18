@@ -68,6 +68,123 @@ class ZDbJdbcTest {
     }
 
     @Test
+    void statementExecuteKeepsResultSetAndUpdateCount() throws Exception {
+        try (Connection conn = DriverManager.getConnection("jdbc:zdb:mem:jdbc-exec-state");
+             Statement st = conn.createStatement()) {
+            st.execute("CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(20))");
+            assertFalse(st.execute("INSERT INTO t VALUES (1, 'a')"));
+            assertEquals(1, st.getUpdateCount());
+            assertNull(st.getResultSet());
+
+            assertTrue(st.execute("SELECT name FROM t WHERE id = 1"));
+            try (ResultSet rs = st.getResultSet()) {
+                assertNotNull(rs);
+                assertTrue(rs.next());
+                assertEquals("a", rs.getString(1));
+            }
+            assertEquals(-1, st.getUpdateCount());
+
+            assertFalse(st.execute("UPDATE t SET name = 'b' WHERE id = 1"));
+            assertEquals(1, st.getUpdateCount());
+
+            try (PreparedStatement ps = conn.prepareStatement("SELECT name FROM t WHERE id = ?")) {
+                ps.setInt(1, 1);
+                assertTrue(ps.execute());
+                try (ResultSet rs = ps.getResultSet()) {
+                    assertTrue(rs.next());
+                    assertEquals("b", rs.getString(1));
+                }
+                assertEquals(-1, ps.getUpdateCount());
+            }
+            try (PreparedStatement ps = conn.prepareStatement("UPDATE t SET name = 'c' WHERE id = ?")) {
+                ps.setInt(1, 1);
+                assertFalse(ps.execute());
+                assertEquals(1, ps.getUpdateCount());
+                assertNull(ps.getResultSet());
+            }
+        }
+    }
+
+    @Test
+    void scalarSelectDefaultValuesAndMetadata() throws Exception {
+        try (Connection conn = DriverManager.getConnection("jdbc:zdb:mem:jdbc-meta")) {
+            DatabaseMetaData md = conn.getMetaData();
+            assertEquals("main", conn.getSchema());
+            assertEquals("main", conn.getCatalog());
+            try (Statement st = conn.createStatement()) {
+                try (ResultSet rs = st.executeQuery("SELECT 1")) {
+                    assertTrue(rs.next());
+                    assertEquals(1, rs.getInt(1));
+                    assertFalse(rs.next());
+                }
+                st.executeUpdate("CREATE TABLE meta_t (id BIGINT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(30) NOT NULL DEFAULT 'anon', age INT)");
+                st.executeUpdate("CREATE INDEX idx_age ON meta_t (age)");
+                assertEquals(1, st.executeUpdate("INSERT INTO meta_t DEFAULT VALUES"));
+                try (ResultSet rs = st.executeQuery("SELECT id, name FROM meta_t")) {
+                    assertTrue(rs.next());
+                    assertEquals(1L, rs.getLong("id"));
+                    assertEquals("anon", rs.getString("name"));
+                }
+                try (ResultSet rs = st.executeQuery(
+                        "SELECT COUNT(*) FROM ( SELECT id, name FROM meta_t ) page_count_")) {
+                    assertTrue(rs.next());
+                    assertEquals(1L, rs.getLong(1));
+                }
+            }
+            try (ResultSet rs = md.getSchemas()) {
+                assertTrue(rs.next());
+                assertEquals("main", rs.getString("TABLE_SCHEM"));
+            }
+            try (ResultSet rs = md.getTables("main", null, "%", new String[]{"TABLE"})) {
+                int count = 0;
+                boolean sawMeta = false;
+                while (rs.next()) {
+                    count++;
+                    if ("meta_t".equals(rs.getString("TABLE_NAME"))) {
+                        sawMeta = true;
+                        assertEquals("TABLE", rs.getString("TABLE_TYPE"));
+                    }
+                }
+                assertTrue(count >= 1);
+                assertTrue(sawMeta);
+            }
+            List<String> columns = new ArrayList<>();
+            try (ResultSet rs = md.getColumns("main", null, "meta_t", "%")) {
+                while (rs.next()) {
+                    columns.add(rs.getString("COLUMN_NAME"));
+                    if ("name".equals(rs.getString("COLUMN_NAME"))) {
+                        assertEquals("VARCHAR", rs.getString("TYPE_NAME"));
+                        assertEquals(30, rs.getInt("COLUMN_SIZE"));
+                        assertEquals("NO", rs.getString("IS_NULLABLE"));
+                        assertEquals("'anon'", rs.getString("COLUMN_DEF"));
+                    }
+                    if ("id".equals(rs.getString("COLUMN_NAME"))) {
+                        assertEquals("YES", rs.getString("IS_AUTOINCREMENT"));
+                    }
+                }
+            }
+            assertEquals(List.of("id", "name", "age"), columns);
+            try (ResultSet rs = md.getPrimaryKeys("main", null, "meta_t")) {
+                assertTrue(rs.next());
+                assertEquals("id", rs.getString("COLUMN_NAME"));
+                assertEquals(1, rs.getInt("KEY_SEQ"));
+                assertFalse(rs.next());
+            }
+            boolean sawAgeIndex = false;
+            try (ResultSet rs = md.getIndexInfo("main", null, "meta_t", false, true)) {
+                while (rs.next()) {
+                    if ("idx_age".equals(rs.getString("INDEX_NAME"))) {
+                        sawAgeIndex = true;
+                        assertEquals("age", rs.getString("COLUMN_NAME"));
+                        assertTrue(rs.getBoolean("NON_UNIQUE"));
+                    }
+                }
+            }
+            assertTrue(sawAgeIndex);
+        }
+    }
+
+    @Test
     void transactionsAndPersistence(@TempDir Path dir) throws Exception {
         String url = "jdbc:zdb:file:" + dir;
         try (Connection conn = DriverManager.getConnection(url)) {

@@ -6,6 +6,11 @@ import com.zifang.z.db.OkResult;
 import com.zifang.z.db.QueryResult;
 import com.zifang.z.db.Result;
 import com.zifang.z.db.UpdateResult;
+import com.zifang.z.db.model.ColumnDef;
+import com.zifang.z.db.model.DataType;
+import com.zifang.z.db.model.Index;
+import com.zifang.z.db.model.Table;
+import com.zifang.z.db.model.TableSchema;
 
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
@@ -23,14 +28,19 @@ import java.sql.Timestamp;
 import java.sql.Types;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
-import java.util.Objects;
+import java.util.Locale;
 import java.util.TreeMap;
+import java.util.regex.Pattern;
 
 /**
  * 基于动态代理的轻量 JDBC 适配器，覆盖 Statement/PreparedStatement/ResultSet/MetaData 常用方法。
  */
 final class ZDbJdbc {
+    private static final String SCHEMA = "main";
+
     private ZDbJdbc() {
     }
 
@@ -141,6 +151,7 @@ final class ZDbJdbc {
                         return databaseMetaData(st);
                     case "getCatalog":
                     case "getSchema":
+                        return SCHEMA;
                     case "getWarnings":
                         return null;
                     case "setReadOnly":
@@ -194,24 +205,51 @@ final class ZDbJdbc {
 
     private static Statement newStatement(ConnState st) {
         String repr = "ZDbStatement";
+        ResultSet[] lastRs = {null};
+        long[] lastUpdate = {-1L};
         return make(Statement.class, (proxy, method, args) -> {
             if (isObjectMethod(method)) return objectMethod(proxy, method, args, repr);
             try {
                 switch (method.getName()) {
                     case "executeQuery": {
                         Result r = runSql(st, (String) args[0], null);
-                        if (r instanceof QueryResult q) return newResultSet(q);
+                        if (r instanceof QueryResult q) {
+                            ResultSet rs = newResultSet(q);
+                            lastRs[0] = rs;
+                            lastUpdate[0] = -1L;
+                            return rs;
+                        }
                         throw new SQLException("该语句不返回结果集");
                     }
                     case "executeUpdate": {
                         Result r = runSql(st, (String) args[0], null);
-                        return updateCount(r);
+                        int count = updateCount(r);
+                        lastRs[0] = null;
+                        lastUpdate[0] = count;
+                        return count;
                     }
                     case "execute": {
                         Result r = runSql(st, (String) args[0], null);
-                        return r instanceof QueryResult;
+                        if (r instanceof QueryResult q) {
+                            lastRs[0] = newResultSet(q);
+                            lastUpdate[0] = -1L;
+                            return true;
+                        }
+                        lastRs[0] = null;
+                        lastUpdate[0] = r instanceof UpdateResult u ? u.affected() : 0L;
+                        return false;
                     }
+                    case "getResultSet":
+                        return lastRs[0];
+                    case "getUpdateCount":
+                        return (int) Math.min(Integer.MAX_VALUE, lastUpdate[0]);
+                    case "getMoreResults":
+                        lastRs[0] = null;
+                        lastUpdate[0] = -1L;
+                        return false;
                     case "close":
+                        lastRs[0] = null;
+                        lastUpdate[0] = -1L;
                         return null;
                     case "isClosed":
                         return false;
@@ -234,6 +272,8 @@ final class ZDbJdbc {
     private static PreparedStatement newPreparedStatement(ConnState st, String sql) {
         TreeMap<Integer, Object> params = new TreeMap<>();
         String repr = "ZDbPreparedStatement";
+        ResultSet[] lastRs = {null};
+        long[] lastUpdate = {-1L};
         return make(PreparedStatement.class, (proxy, method, args) -> {
             if (isObjectMethod(method)) return objectMethod(proxy, method, args, repr);
             String name = method.getName();
@@ -261,18 +301,43 @@ final class ZDbJdbc {
                         return null;
                     case "executeQuery": {
                         Result r = runSql(st, sql, paramsArray(params));
-                        if (r instanceof QueryResult q) return newResultSet(q);
+                        if (r instanceof QueryResult q) {
+                            ResultSet rs = newResultSet(q);
+                            lastRs[0] = rs;
+                            lastUpdate[0] = -1L;
+                            return rs;
+                        }
                         throw new SQLException("该语句不返回结果集");
                     }
                     case "executeUpdate": {
                         Result r = runSql(st, sql, paramsArray(params));
-                        return updateCount(r);
+                        int count = updateCount(r);
+                        lastRs[0] = null;
+                        lastUpdate[0] = count;
+                        return count;
                     }
                     case "execute": {
                         Result r = runSql(st, sql, paramsArray(params));
-                        return r instanceof QueryResult;
+                        if (r instanceof QueryResult q) {
+                            lastRs[0] = newResultSet(q);
+                            lastUpdate[0] = -1L;
+                            return true;
+                        }
+                        lastRs[0] = null;
+                        lastUpdate[0] = r instanceof UpdateResult u ? u.affected() : 0L;
+                        return false;
                     }
+                    case "getResultSet":
+                        return lastRs[0];
+                    case "getUpdateCount":
+                        return (int) Math.min(Integer.MAX_VALUE, lastUpdate[0]);
+                    case "getMoreResults":
+                        lastRs[0] = null;
+                        lastUpdate[0] = -1L;
+                        return false;
                     case "close":
+                        lastRs[0] = null;
+                        lastUpdate[0] = -1L;
                         return null;
                     case "isClosed":
                         return false;
@@ -533,6 +598,8 @@ final class ZDbJdbc {
                     return Connection.TRANSACTION_SERIALIZABLE;
                 case "getIdentifierQuoteString":
                     return "\"";
+                case "getSearchStringEscape":
+                    return "\\";
                 case "getSQLKeywords":
                 case "getNumericFunctions":
                 case "getStringFunctions":
@@ -541,9 +608,281 @@ final class ZDbJdbc {
                     return "";
                 case "isReadOnly":
                     return false;
+                case "getSchemas":
+                    return newResultSet(new QueryResult(
+                            List.of("TABLE_SCHEM", "TABLE_CATALOG"),
+                            List.of(List.of(SCHEMA, SCHEMA))));
+                case "getCatalogs":
+                    return newResultSet(new QueryResult(
+                            List.of("TABLE_CAT"),
+                            List.of(List.of(SCHEMA))));
+                case "getTableTypes":
+                    return newResultSet(new QueryResult(
+                            List.of("TABLE_TYPE"),
+                            List.of(List.of("TABLE"))));
+                case "getTables":
+                    return newResultSet(tablesResult(st.db, args));
+                case "getColumns":
+                    return newResultSet(columnsResult(st.db, args));
+                case "getPrimaryKeys":
+                    return newResultSet(primaryKeysResult(st.db, args));
+                case "getIndexInfo":
+                    return newResultSet(indexInfoResult(st.db, args));
+                case "getImportedKeys":
+                case "getExportedKeys":
+                case "getCrossReference":
+                    return newResultSet(new QueryResult(foreignKeyColumns(), List.of()));
+                case "getProcedures":
+                    return newResultSet(new QueryResult(
+                            Arrays.asList("PROCEDURE_CAT", "PROCEDURE_SCHEM", "PROCEDURE_NAME",
+                                    "RESERVED1", "RESERVED2", "RESERVED3", "REMARKS",
+                                    "PROCEDURE_TYPE", "SPECIFIC_NAME"), List.of()));
+                case "getProcedureColumns":
+                    return newResultSet(new QueryResult(
+                            Arrays.asList("PROCEDURE_CAT", "PROCEDURE_SCHEM", "PROCEDURE_NAME",
+                                    "COLUMN_NAME", "COLUMN_TYPE", "DATA_TYPE", "TYPE_NAME",
+                                    "PRECISION", "LENGTH", "SCALE", "RADIX", "NULLABLE", "REMARKS",
+                                    "COLUMN_DEF", "SQL_DATA_TYPE", "SQL_DATETIME_SUB",
+                                    "CHAR_OCTET_LENGTH", "ORDINAL_POSITION", "IS_NULLABLE",
+                                    "SPECIFIC_NAME"), List.of()));
+                case "getBestRowIdentifier":
+                case "getVersionColumns":
+                case "getTablePrivileges":
+                case "getColumnPrivileges":
+                case "getUDTs":
+                case "getAttributes":
+                case "getSuperTables":
+                case "getSuperTypes":
+                    return newResultSet(new QueryResult(List.of("COLUMN_NAME"), List.of()));
+                case "getTypeInfo":
+                    return newResultSet(typeInfoResult());
+                case "supportsSchemasInTableDefinitions":
+                case "supportsSchemasInDataManipulation":
+                case "supportsCatalogsInTableDefinitions":
+                case "supportsCatalogsInDataManipulation":
+                    return true;
+                case "supportsMixedCaseIdentifiers":
+                case "supportsMixedCaseQuotedIdentifiers":
+                    return false;
+                case "storesLowerCaseIdentifiers":
+                case "storesLowerCaseQuotedIdentifiers":
+                    return true;
+                case "getSQLStateType":
+                    return DatabaseMetaData.sqlStateSQL;
+                case "getResultSetHoldability":
+                    return ResultSet.HOLD_CURSORS_OVER_COMMIT;
                 default:
                     return defaultValue(method.getReturnType());
             }
         }, repr);
+    }
+
+    private static List<String> foreignKeyColumns() {
+        return Arrays.asList("PKTABLE_CAT", "PKTABLE_SCHEM", "PKTABLE_NAME", "PKCOLUMN_NAME",
+                "FKTABLE_CAT", "FKTABLE_SCHEM", "FKTABLE_NAME", "FKCOLUMN_NAME",
+                "KEY_SEQ", "UPDATE_RULE", "DELETE_RULE", "FK_NAME", "PK_NAME", "DEFERRABILITY");
+    }
+
+    private static QueryResult tablesResult(Database db, Object[] args) {
+        String catalog = arg(args, 0);
+        String schemaPattern = arg(args, 1);
+        String tablePattern = arg(args, 2);
+        String[] types = args != null && args.length > 3 ? (String[]) args[3] : null;
+        List<String> cols = Arrays.asList("TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "TABLE_TYPE",
+                "REMARKS", "TYPE_CAT", "TYPE_SCHEM", "TYPE_NAME", "SELF_REFERENCING_COL_NAME",
+                "REF_GENERATION");
+        List<List<Object>> rows = new ArrayList<>();
+        if (!schemaAccepted(catalog, schemaPattern) || !typeAccepted(types, "TABLE")) {
+            return new QueryResult(cols, rows);
+        }
+        synchronized (db) {
+            for (String name : db.tableNames()) {
+                if (!patternMatches(tablePattern, name)) continue;
+                rows.add(Arrays.asList(SCHEMA, SCHEMA, name, "TABLE", "", null, null, null, null, null));
+            }
+        }
+        return new QueryResult(cols, rows);
+    }
+
+    private static QueryResult columnsResult(Database db, Object[] args) {
+        String catalog = arg(args, 0);
+        String schemaPattern = arg(args, 1);
+        String tablePattern = arg(args, 2);
+        String columnPattern = arg(args, 3);
+        List<String> cols = Arrays.asList("TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "COLUMN_NAME",
+                "DATA_TYPE", "TYPE_NAME", "COLUMN_SIZE", "BUFFER_LENGTH", "DECIMAL_DIGITS",
+                "NUM_PREC_RADIX", "NULLABLE", "REMARKS", "COLUMN_DEF", "SQL_DATA_TYPE",
+                "SQL_DATETIME_SUB", "CHAR_OCTET_LENGTH", "ORDINAL_POSITION", "IS_NULLABLE",
+                "SCOPE_CATALOG", "SCOPE_SCHEMA", "SCOPE_TABLE", "SOURCE_DATA_TYPE",
+                "IS_AUTOINCREMENT", "IS_GENERATEDCOLUMN");
+        List<List<Object>> rows = new ArrayList<>();
+        if (!schemaAccepted(catalog, schemaPattern)) return new QueryResult(cols, rows);
+        synchronized (db) {
+            for (String name : db.tableNames()) {
+                if (!patternMatches(tablePattern, name)) continue;
+                Table table = db.findTable(name);
+                if (table == null) continue;
+                TableSchema schema = table.schema();
+                List<ColumnDef> defs = schema.columns();
+                for (int i = 0; i < defs.size(); i++) {
+                    ColumnDef c = defs.get(i);
+                    if (!patternMatches(columnPattern, c.name())) continue;
+                    int size = columnSize(c);
+                    int nullable = c.nullable() ? DatabaseMetaData.columnNullable : DatabaseMetaData.columnNoNulls;
+                    Object def = defaultLiteral(c.defaultValue());
+                    String typeName = c.type().name();
+                    rows.add(Arrays.asList(SCHEMA, SCHEMA, schema.name(), c.name(),
+                            sqlTypeOf(c.type()), typeName, size, null, decimalDigits(c), 10,
+                            nullable, "", def, null, null, c.type() == DataType.VARCHAR ? size : null,
+                            i + 1, c.nullable() ? "YES" : "NO", null, null, null, null,
+                            c.autoIncrement() ? "YES" : "NO", "NO"));
+                }
+            }
+        }
+        return new QueryResult(cols, rows);
+    }
+
+    private static QueryResult primaryKeysResult(Database db, Object[] args) {
+        String catalog = arg(args, 0);
+        String schema = arg(args, 1);
+        String tableName = arg(args, 2);
+        List<String> cols = Arrays.asList("TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME",
+                "COLUMN_NAME", "KEY_SEQ", "PK_NAME");
+        List<List<Object>> rows = new ArrayList<>();
+        if (!schemaAccepted(catalog, schema)) return new QueryResult(cols, rows);
+        synchronized (db) {
+            Table table = db.findTable(tableName);
+            if (table == null) return new QueryResult(cols, rows);
+            TableSchema schemaDef = table.schema();
+            int seq = 1;
+            for (String pk : schemaDef.primaryKeyColumns()) {
+                rows.add(Arrays.asList(SCHEMA, SCHEMA, schemaDef.name(), pk, seq++, "primary"));
+            }
+        }
+        return new QueryResult(cols, rows);
+    }
+
+    private static QueryResult indexInfoResult(Database db, Object[] args) {
+        String catalog = arg(args, 0);
+        String schema = arg(args, 1);
+        String tableName = arg(args, 2);
+        boolean uniqueOnly = args != null && args.length > 3 && Boolean.TRUE.equals(args[3]);
+        List<String> cols = Arrays.asList("TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME",
+                "NON_UNIQUE", "INDEX_QUALIFIER", "INDEX_NAME", "TYPE", "ORDINAL_POSITION",
+                "COLUMN_NAME", "ASC_OR_DESC", "CARDINALITY", "PAGES", "FILTER_CONDITION");
+        List<List<Object>> rows = new ArrayList<>();
+        if (!schemaAccepted(catalog, schema)) return new QueryResult(cols, rows);
+        synchronized (db) {
+            Table table = db.findTable(tableName);
+            if (table == null) return new QueryResult(cols, rows);
+            TableSchema schemaDef = table.schema();
+            long rowCount = table.rowMap().size();
+            for (Index idx : table.indexes()) {
+                if (uniqueOnly && !idx.unique()) continue;
+                int pos = 1;
+                for (String colName : idx.columnNames()) {
+                    rows.add(Arrays.asList(SCHEMA, SCHEMA, schemaDef.name(), !idx.unique(),
+                            null, idx.name(), DatabaseMetaData.tableIndexOther, pos++,
+                            colName, "A", rowCount, 0L, null));
+                }
+            }
+        }
+        return new QueryResult(cols, rows);
+    }
+
+    private static QueryResult typeInfoResult() {
+        List<String> cols = Arrays.asList("TYPE_NAME", "DATA_TYPE", "PRECISION",
+                "LITERAL_PREFIX", "LITERAL_SUFFIX", "CREATE_PARAMS", "NULLABLE",
+                "CASE_SENSITIVE", "SEARCHABLE", "UNSIGNED_ATTRIBUTE", "FIXED_PREC_SCALE",
+                "AUTO_INCREMENT", "LOCAL_TYPE_NAME", "MINIMUM_SCALE", "MAXIMUM_SCALE",
+                "SQL_DATA_TYPE", "SQL_DATETIME_SUB", "NUM_PREC_RADIX");
+        List<List<Object>> rows = new ArrayList<>();
+        for (DataType type : DataType.values()) {
+            int sqlType = sqlTypeOf(type);
+            rows.add(Arrays.asList(type.name(), sqlType,
+                    (Object) (type == DataType.VARCHAR ? 255 : 0), null, null, null,
+                    DatabaseMetaData.typeNullable, true, DatabaseMetaData.typeSearchable,
+                    false, false, type == DataType.INT || type == DataType.BIGINT,
+                    type.name(), 0, 0, null, null, 10));
+        }
+        return new QueryResult(cols, rows);
+    }
+
+    private static String arg(Object[] args, int i) {
+        return args != null && args.length > i && args[i] != null ? String.valueOf(args[i]) : null;
+    }
+
+    private static boolean schemaAccepted(String catalog, String schemaPattern) {
+        if (catalog != null && !catalog.trim().isEmpty() && !SCHEMA.equalsIgnoreCase(catalog.trim())) {
+            return false;
+        }
+        return schemaPattern == null || schemaPattern.trim().isEmpty()
+                || SCHEMA.equalsIgnoreCase(schemaPattern.trim());
+    }
+
+    private static boolean typeAccepted(String[] types, String type) {
+        if (types == null || types.length == 0) return true;
+        for (String t : types) {
+            if (t != null && type.equalsIgnoreCase(t.trim())) return true;
+        }
+        return false;
+    }
+
+    private static boolean patternMatches(String pattern, String value) {
+        if (pattern == null || pattern.isEmpty()) return true;
+        if (value == null) return false;
+        if ("%".equals(pattern)) return true;
+        StringBuilder regex = new StringBuilder();
+        for (int i = 0; i < pattern.length(); i++) {
+            char c = pattern.charAt(i);
+            if (c == '\\' && i + 1 < pattern.length()) {
+                regex.append(Pattern.quote(String.valueOf(pattern.charAt(++i))));
+            } else if (c == '%') {
+                regex.append(".*");
+            } else if (c == '_') {
+                regex.append('.');
+            } else {
+                regex.append(Pattern.quote(String.valueOf(c)));
+            }
+        }
+        return Pattern.compile(regex.toString(), Pattern.CASE_INSENSITIVE | Pattern.DOTALL)
+                .matcher(value).matches();
+    }
+
+    private static int sqlTypeOf(DataType type) {
+        return switch (type) {
+            case INT -> Types.INTEGER;
+            case BIGINT -> Types.BIGINT;
+            case DOUBLE -> Types.DOUBLE;
+            case DECIMAL -> Types.DECIMAL;
+            case VARCHAR -> Types.VARCHAR;
+            case BOOLEAN -> Types.BOOLEAN;
+            case TIMESTAMP -> Types.TIMESTAMP;
+        };
+    }
+
+    private static int columnSize(ColumnDef c) {
+        if (c.length() > 0) return c.length();
+        return switch (c.type()) {
+            case INT -> 11;
+            case BIGINT -> 20;
+            case DOUBLE -> 22;
+            case DECIMAL -> 38;
+            case VARCHAR -> 255;
+            case BOOLEAN -> 1;
+            case TIMESTAMP -> 26;
+        };
+    }
+
+    private static int decimalDigits(ColumnDef c) {
+        return c.type() == DataType.DECIMAL ? 0 : 0;
+    }
+
+    private static Object defaultLiteral(Object value) {
+        if (value == null) return null;
+        if (value instanceof String s) {
+            return "'" + s.replace("'", "''") + "'";
+        }
+        return String.valueOf(value);
     }
 }

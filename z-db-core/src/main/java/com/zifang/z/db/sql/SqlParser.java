@@ -63,7 +63,8 @@ public final class SqlParser {
 
     public record SelectStmt(List<SelectItem> items, boolean distinct, String table, String alias,
                              List<Join> joins, Expr where, List<Expr> groupBy, Expr having,
-                             List<OrderItem> orderBy, Long limit, Long offset) implements Stmt {}
+                             List<OrderItem> orderBy, Long limit, Long offset,
+                             SelectStmt fromSubquery) implements Stmt {}
 
     public interface Expr {}
     public record Literal(Object value) implements Expr {}
@@ -491,21 +492,26 @@ public final class SqlParser {
             }
             expectSym(")");
         }
-        expectKw("VALUES");
         List<List<Expr>> rows = new ArrayList<>();
-        do {
-            expectSym("(");
-            List<Expr> row = new ArrayList<>();
-            if (!matchSym(")")) {
-                while (true) {
-                    if (matchKw("DEFAULT")) row.add(new Literal(DEFAULT_MARKER));
-                    else row.add(parseExpr());
-                    if (!matchSym(",")) break;
+        if (matchKw("DEFAULT")) {
+            expectKw("VALUES");
+            rows.add(new ArrayList<>());
+        } else {
+            expectKw("VALUES");
+            do {
+                expectSym("(");
+                List<Expr> row = new ArrayList<>();
+                if (!matchSym(")")) {
+                    while (true) {
+                        if (matchKw("DEFAULT")) row.add(new Literal(DEFAULT_MARKER));
+                        else row.add(parseExpr());
+                        if (!matchSym(",")) break;
+                    }
+                    expectSym(")");
                 }
-                expectSym(")");
-            }
-            rows.add(row);
-        } while (matchSym(","));
+                rows.add(row);
+            } while (matchSym(","));
+        }
         return new InsertStmt(table, columns, rows);
     }
 
@@ -548,28 +554,38 @@ public final class SqlParser {
             }
             if (!matchSym(",")) break;
         }
-        expectKw("FROM");
-        String table = expectIdent();
-        String alias = parseOptionalAlias();
+        String table = null;
+        String alias = null;
+        SelectStmt fromSubquery = null;
         List<Join> joins = new ArrayList<>();
-        while (true) {
-            boolean left = false;
-            if (matchKw("INNER")) {
-                expectKw("JOIN");
-            } else if (matchKw("LEFT")) {
-                matchKw("OUTER");
-                expectKw("JOIN");
-                left = true;
-            } else if (matchKw("JOIN")) {
-                // 默认 INNER JOIN
+        if (matchKw("FROM")) {
+            if (matchSym("(")) {
+                fromSubquery = parseSelect();
+                expectSym(")");
+                alias = parseOptionalAlias();
             } else {
-                break;
+                table = expectIdent();
+                alias = parseOptionalAlias();
+                while (true) {
+                    boolean left = false;
+                    if (matchKw("INNER")) {
+                        expectKw("JOIN");
+                    } else if (matchKw("LEFT")) {
+                        matchKw("OUTER");
+                        expectKw("JOIN");
+                        left = true;
+                    } else if (matchKw("JOIN")) {
+                        // 默认 INNER JOIN
+                    } else {
+                        break;
+                    }
+                    String jt = expectIdent();
+                    String ja = parseOptionalAlias();
+                    expectKw("ON");
+                    Expr on = parseExpr();
+                    joins.add(new Join(jt, ja, left, on));
+                }
             }
-            String jt = expectIdent();
-            String ja = parseOptionalAlias();
-            expectKw("ON");
-            Expr on = parseExpr();
-            joins.add(new Join(jt, ja, left, on));
         }
         Expr where = null;
         List<Expr> groupBy = new ArrayList<>();
@@ -599,7 +615,7 @@ public final class SqlParser {
             if (matchKw("OFFSET")) offset = Long.parseLong(next().text);
         }
         if (matchKw("OFFSET")) offset = Long.parseLong(next().text);
-        return new SelectStmt(items, distinct, table, alias, joins, where, groupBy, having, orderBy, limit, offset);
+        return new SelectStmt(items, distinct, table, alias, joins, where, groupBy, having, orderBy, limit, offset, fromSubquery);
     }
 
     private String parseOptionalAlias() {
