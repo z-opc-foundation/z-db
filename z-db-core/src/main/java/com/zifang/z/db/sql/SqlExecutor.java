@@ -1,6 +1,7 @@
 package com.zifang.z.db.sql;
 
 import com.zifang.z.db.Database;
+import com.zifang.util.core.lang.StringUtil;
 import com.zifang.z.db.OkResult;
 import com.zifang.z.db.QueryResult;
 import com.zifang.z.db.Result;
@@ -1055,7 +1056,7 @@ public final class SqlExecutor {
             case "LENGTH":
                 return args.get(0) == null ? null : (long) String.valueOf(args.get(0)).length();
             case "TRIM":
-                return args.get(0) == null ? null : String.valueOf(args.get(0)).trim();
+                return StringUtil.trim(StringUtil.toString(args.get(0)));
             case "ABS": {
                 if (args.get(0) == null) return null;
                 Object v = args.get(0);
